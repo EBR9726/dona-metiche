@@ -82,6 +82,13 @@
       renderProductGrid();
       if(panelActivo('config'))renderConfig();
     });
+    // Sincronizar precios de la tienda web
+    onValue(ref(db,'tienda/precios'),snap=>{
+      const precios=snap.val()||{};
+      PRODUCTOS=PRODUCTOS.map(p=>({...p,precio:precios[p.id]!==undefined?precios[p.id]:p.precio}));
+      window.PRODUCTOS=PRODUCTOS;
+      renderProductGrid();
+    });
   }
   function panelActivo(t){const el=document.getElementById('tab-'+t);return el&&el.classList.contains('active');}
   async function ajustarStock(id,delta){const actual=(inventario[id]||0)+delta;await set(ref(db,'inventario/'+id),Math.max(0,actual));}
