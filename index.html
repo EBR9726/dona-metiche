@@ -2,7 +2,7 @@
 <html lang="es">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover">
 <title>Salsa Doña Metiche</title>
 <script type="text/javascript" src="https://cdn.jsdelivr.net/npm/@emailjs/browser@4/dist/email.min.js"></script>
 <script type="module">
@@ -155,24 +155,30 @@
   // PROMO AUTOMATICA
   // Cuando hay 3+ unidades normales del mismo ml, las convierte en promo
   // preservando exactamente que receta/id va en cada lugar
+  function getPromoCfg(ml){
+    const p=window._PROMOS_TIENDA;
+    const defaults={235:{cantidad:3,precio:250},120:{cantidad:3,precio:150},29:{cantidad:3,precio:60}};
+    return (p&&p['p'+ml])||defaults[ml]||{cantidad:3,precio:60};
+  }
+
   function verificarPromoAutomatica(){
-    [235,120].forEach(ml=>{
+    [235,120,29].forEach(ml=>{
       const itemsML=carrito.filter(c=>!c.promo&&c.ml===ml);
       const totalUnd=itemsML.reduce((a,c)=>a+c.qty,0);
-      if(totalUnd<3)return;
-      const grupos=Math.floor(totalUnd/3);
-      const precio=ml===235?250:150;
-      const normalU=ml===235?100:60;
-      // Construir lineas exactas: que ids y cuantos de cada uno van a la promo
-      let porAsignar=grupos*3;
+      const cfg=getPromoCfg(ml);
+      if(totalUnd<cfg.cantidad)return;
+      const grupos=Math.floor(totalUnd/cfg.cantidad);
+      const precio=cfg.precio;
+      const prodRef=PRODUCTOS.find(p=>p.ml===ml);
+      const normalU=prodRef?prodRef.precio:(ml===235?100:ml===120?60:25);
+      let porAsignar=grupos*cfg.cantidad;
       const lineas=[];
       for(const item of itemsML){
         if(porAsignar<=0)break;
         const tomar=Math.min(item.qty,porAsignar);
         if(tomar>0){lineas.push({id:item.id,receta:item.receta,nombre:item.nombre,qty:tomar});porAsignar-=tomar;}
       }
-      // Quitar de carrito los items normales que van a la promo
-      let restante=grupos*3;
+      let restante=grupos*cfg.cantidad;
       for(const item of itemsML){
         if(restante<=0)break;
         const quitar=Math.min(item.qty,restante);
@@ -182,7 +188,7 @@
       const desc=lineas.map(l=>l.receta.split(' ')[0]+'x'+l.qty).join(', ');
       carrito.push({
         promo:'p'+ml,
-        nombre:'Promo '+(grupos>1?grupos+'x ':'')+promoCfg.cantidad+'x'+ml+'ml',
+        nombre:'Promo '+(grupos>1?grupos+'x ':'')+cfg.cantidad+'x'+ml+'ml',
         desglose:desc, ml, precio:precio*grupos,
         precioUnitarioNormal:normalU, qty:grupos, lineas
       });
@@ -194,7 +200,11 @@
   function addProducto(id){
     const p=PRODUCTOS.find(x=>x.id===id); if(!p)return;
     const stock=inventario[id]||0;
-    const enCarrito=carrito.filter(c=>!c.promo&&c.id===id).reduce((a,c)=>a+c.qty,0);
+    const enCarritoNormal=carrito.filter(c=>!c.promo&&c.id===id).reduce((a,c)=>a+c.qty,0);
+    const enPromo=carrito.filter(c=>c.promo&&c.lineas).reduce((a,c)=>{
+      const l=c.lineas.find(x=>x.id===id);return a+(l?l.qty*c.qty:0);
+    },0);
+    const enCarrito=enCarritoNormal+enPromo;
     if(stock<=enCarrito){toast('Sin stock para '+p.nombre,true);return;}
     const ex=carrito.find(c=>!c.promo&&c.id===id);
     if(ex)ex.qty++; else carrito.push({id,nombre:p.nombre,receta:p.receta,ml:p.ml,precio:p.precio,qty:1});
