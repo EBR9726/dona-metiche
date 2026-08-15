@@ -89,6 +89,10 @@
       window.PRODUCTOS=PRODUCTOS;
       renderProductGrid();
     });
+    onValue(ref(db,'tienda/promos'),snap=>{
+      const data=snap.val();
+      if(data) window._PROMOS_TIENDA=data;
+    });
   }
   function panelActivo(t){const el=document.getElementById('tab-'+t);return el&&el.classList.contains('active');}
   async function ajustarStock(id,delta){const actual=(inventario[id]||0)+delta;await set(ref(db,'inventario/'+id),Math.max(0,actual));}
@@ -177,8 +181,8 @@
       carrito=carrito.filter(c=>c.qty>0);
       const desc=lineas.map(l=>l.receta.split(' ')[0]+'x'+l.qty).join(', ');
       carrito.push({
-        promo:ml===235?'3x235':'3x120',
-        nombre:'Promo '+(grupos>1?grupos+'x':'')+'3x'+ml+'ml',
+        promo:'p'+ml,
+        nombre:'Promo '+(grupos>1?grupos+'x ':'')+promoCfg.cantidad+'x'+ml+'ml',
         desglose:desc, ml, precio:precio*grupos,
         precioUnitarioNormal:normalU, qty:grupos, lineas
       });
@@ -237,8 +241,9 @@
         toast('Stock insuficiente de '+(p?p.nombre:id),true);return;
       }
     }
-    const precio=tipo==='3x235'?250:150;
-    const normalU=ml===235?100:60;
+    const promoCfgM=(window._PROMOS_TIENDA&&window._PROMOS_TIENDA['p'+ml])||{cantidad:3,precio:ml===235?250:ml===120?150:60};
+    const precio=promoCfgM.precio;
+    const normalU=PRODUCTOS.find(p=>p.ml===ml)?PRODUCTOS.find(p=>p.ml===ml).precio:ml===235?100:ml===120?60:25;
     const lineasRaw=ids.map(id=>{const p=PRODUCTOS.find(x=>x.id===id);return{id,receta:p.receta,nombre:p.nombre,qty:1};});
     const lineas=[];const seen={};
     for(const l of lineasRaw){
@@ -294,7 +299,7 @@
     if(c.promo){
       const nuevo=c.qty+d;
       if(nuevo<1){carrito.splice(idx,1);}
-      else{c.qty=nuevo;c.precio=(c.ml===235?250:150)*nuevo;}
+      else{const pcfg=(window._PROMOS_TIENDA&&window._PROMOS_TIENDA['p'+c.ml])||{precio:c.ml===235?250:c.ml===120?150:60};c.qty=nuevo;c.precio=pcfg.precio*nuevo;}
     }else{
       const stock=inventario[c.id]||0;
       c.qty=Math.max(1,Math.min(c.qty+d,stock));
