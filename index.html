@@ -7,9 +7,8 @@
 <script type="text/javascript" src="https://cdn.jsdelivr.net/npm/@emailjs/browser@4/dist/email.min.js"></script>
 <script type="module">
   import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
-  import { getDatabase, ref, set, push, onValue, update } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-database.js";
+  import { getDatabase, ref, set, push, onValue, update, remove, get } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-database.js";
 
-  // PEGA AQUI TU CONFIGURACION DE FIREBASE
   const firebaseConfig = {
     apiKey: "AIzaSyB2kHzrWrHVjflYnarEvL9UmX4nMFcfBGI",
     authDomain: "salsa-dona-metiche.firebaseapp.com",
@@ -23,9 +22,6 @@
   const app = initializeApp(firebaseConfig);
   const db  = getDatabase(app);
 
-  // ══════════════════════════════════════════════════
-  //  📧 PEGA AQUI TU CONFIGURACION DE EMAILJS
-  // ══════════════════════════════════════════════════
   const EMAILJS_CONFIG = {
     serviceId: "Ventassalsadonametiche",
     templateId: "template_qy9b32r",
@@ -38,83 +34,102 @@
   }
   initEmailJS();
 
-  const CATALOGO_BASE = [
-    {id:'MOR-235',codigo:'7501001000001',nombre:'Morita 235 ml',   receta:'Morita',        ml:235,precio:100},
-    {id:'MOR-120',codigo:'7501001000002',nombre:'Morita 120 ml',   receta:'Morita',        ml:120,precio:60},
-    {id:'MOR-29', codigo:'7501001000003',nombre:'Morita 29 ml',    receta:'Morita',        ml:29, precio:25},
-    {id:'HAB-235',codigo:'7501001000004',nombre:'Habanero 235 ml', receta:'Habanero',      ml:235,precio:100},
-    {id:'HAB-120',codigo:'7501001000005',nombre:'Habanero 120 ml', receta:'Habanero',      ml:120,precio:60},
-    {id:'HAB-29', codigo:'7501001000006',nombre:'Habanero 29 ml',  receta:'Habanero',      ml:29, precio:25},
-    {id:'ARL-235',codigo:'7501001000007',nombre:'Chile de arbol 235 ml',receta:'Chile de arbol',ml:235,precio:100},
-    {id:'ARL-120',codigo:'7501001000008',nombre:'Chile de arbol 120 ml',receta:'Chile de arbol',ml:120,precio:60},
-    {id:'ARL-29', codigo:'7501001000009',nombre:'Chile de arbol 29 ml', receta:'Chile de arbol',ml:29, precio:25},
-  ];
+  // ── ESTADO ──────────────────────────────────────────
+  let inventario={}, historial={}, historialArr=[], carrito=[];
+  let recetas={};          // { recetaId: {nombre, activa, tallas:{tallaId:{ml,precio,codigo}}} }
+  let promosTienda={};     // { p235:{cantidad,precio}, ... }
+  let scannerActivo=false, codeReader=null;
+  let entradaSel=null, mermaSel=null;
+  let chartInstances={};
+  let envioModalKey=null;
 
-  let PRODUCTOS = CATALOGO_BASE.map(p=>({...p}));
-  window.PRODUCTOS = PRODUCTOS;
+  window._db=db; window._dbRefs={ref,set,push,onValue,update,remove,get};
 
-  let inventario={}, historial=[], historialRaw={}, carrito=[];
-  let metodoPago='efectivo', totalVenta=0, activeFilter='', entradaSel=null;
-  let chartInstances={}, scannerActivo=false, codeReader=null;
-  let descMayoreoTipo='pct', descMayoreoPct=0, descMayoreoPrecio=null;
-  const RECETAS=['Morita','Habanero','Chile de arbol'];
+  // ── HELPERS ─────────────────────────────────────────
+  function getProductos(){
+    const prods=[];
+    Object.entries(recetas).forEach(([rid,r])=>{
+      if(!r.activa)return;
+      Object.entries(r.tallas||{}).forEach(([tid,t])=>{
+        prods.push({
+          id: rid+'_'+tid,
+          recetaId: rid,
+          tallaId: tid,
+          nombre: r.nombre+' '+t.ml+' ml',
+          receta: r.nombre,
+          ml: t.ml,
+          precio: t.precio||0,
+          codigo: t.codigo||''
+        });
+      });
+    });
+    return prods.sort((a,b)=>a.receta.localeCompare(b.receta)||a.ml-b.ml);
+  }
 
-  // FIREBASE
+  function getStock(id){return inventario[id]||0;}
+
+  async function ajustarStock(id,delta){
+    const actual=(inventario[id]||0)+delta;
+    await set(ref(db,'inventario/'+id),Math.max(0,actual));
+  }
+  async function registrarMovimiento(entry){await push(ref(db,'historial'),entry);}
+
+  function getPromoCfg(ml){
+    const d={235:{cantidad:3,precio:250},120:{cantidad:3,precio:150},29:{cantidad:3,precio:60}};
+    return (promosTienda&&promosTienda['p'+ml])||d[ml]||{cantidad:3,precio:60};
+  }
+
+  // ── FIREBASE SUSCRIPCIONES ───────────────────────────
   function iniciarSuscripciones(){
+    onValue(ref(db,'recetas'),snap=>{
+      recetas=snap.val()||{};
+      renderProductGrid();
+      renderInventario();
+      filtrarSel();
+      filtrarMerma();
+      if(panelActivo('config'))renderConfig();
+    });
     onValue(ref(db,'inventario'),snap=>{
       inventario=snap.val()||{};
-      renderProductGrid(); renderInventario();
+      renderProductGrid();
+      renderInventario();
       if(panelActivo('graficas'))renderGraficas();
     });
     onValue(ref(db,'historial'),snap=>{
-      const raw=snap.val()||{};
-      historialRaw=raw;
-      historial=Object.entries(raw).map(([key,val])=>({...val,_key:key})).sort((a,b)=>new Date(b.fecha)-new Date(a.fecha));
+      historial=snap.val()||{};
+      historialArr=Object.entries(historial)
+        .map(([k,v])=>({...v,_key:k}))
+        .sort((a,b)=>new Date(b.fecha)-new Date(a.fecha));
       if(panelActivo('historial'))renderHistorial();
       if(panelActivo('graficas'))renderGraficas();
       if(panelActivo('mermas'))renderMermas();
       if(panelActivo('envios'))renderEnvios();
     });
-    onValue(ref(db,'config/codigos'),snap=>{
-      const codigos=snap.val()||{};
-      PRODUCTOS=CATALOGO_BASE.map(p=>({...p,codigo:codigos[p.id]||p.codigo}));
-      window.PRODUCTOS=PRODUCTOS;
-      renderProductGrid();
-      if(panelActivo('config'))renderConfig();
-    });
-    // Sincronizar precios de la tienda web
-    onValue(ref(db,'tienda/precios'),snap=>{
-      const precios=snap.val()||{};
-      PRODUCTOS=PRODUCTOS.map(p=>({...p,precio:precios[p.id]!==undefined?precios[p.id]:p.precio}));
-      window.PRODUCTOS=PRODUCTOS;
-      renderProductGrid();
-    });
     onValue(ref(db,'tienda/promos'),snap=>{
-      const data=snap.val();
-      if(data) window._PROMOS_TIENDA=data;
+      promosTienda=snap.val()||{};
     });
   }
-  function panelActivo(t){const el=document.getElementById('tab-'+t);return el&&el.classList.contains('active');}
-  async function ajustarStock(id,delta){const actual=(inventario[id]||0)+delta;await set(ref(db,'inventario/'+id),Math.max(0,actual));}
-  async function registrarMovimiento(entry){await push(ref(db,'historial'),entry);}
 
-  // TABS
+  function panelActivo(t){const el=document.getElementById('tab-'+t);return el&&el.classList.contains('active');}
+
+  // ── TABS ────────────────────────────────────────────
   function showTab(t,el){
     document.querySelectorAll('.nav-tab').forEach(x=>x.classList.remove('active'));
     document.querySelectorAll('.panel').forEach(x=>x.classList.remove('active'));
-    el.classList.add('active'); document.getElementById('tab-'+t).classList.add('active');
+    el.classList.add('active');
+    document.getElementById('tab-'+t).classList.add('active');
     if(t==='inventario')renderInventario();
     if(t==='historial')renderHistorial();
     if(t==='graficas')renderGraficas();
     if(t==='entrada')filtrarSel();
     if(t==='config')renderConfig();
     if(t==='mermas'){filtrarMerma();renderMermas();}
-    if(t==='envios'){renderEnvios();}
+    if(t==='envios')renderEnvios();
     if(t!=='pos'&&scannerActivo)detenerScanner();
   }
   window.showTab=showTab;
 
-  // TOAST
+  // ── TOAST ───────────────────────────────────────────
   let toastTimer;
   function toast(msg,error=false){
     const el=document.getElementById('toast'),inner=document.getElementById('toast-inner');
@@ -124,7 +139,16 @@
   }
   window._toast=toast;
 
-  // SCANNER
+  function toastExito(titulo,subtitulo){
+    const el=document.getElementById('toast-exito');
+    document.getElementById('te-titulo').textContent=titulo;
+    document.getElementById('te-sub').textContent=subtitulo;
+    el.classList.add('show');
+    clearTimeout(window._teTimer);
+    window._teTimer=setTimeout(()=>el.classList.remove('show'),3500);
+  }
+
+  // ── SCANNER ─────────────────────────────────────────
   function iniciarScanner(inputId){
     if(!window.ZXing){toast('Cargando escaner...');return;}
     if(scannerActivo){detenerScanner();return;}
@@ -148,29 +172,21 @@
   window.iniciarScanner=iniciarScanner;
   function detenerScanner(){
     if(codeReader){codeReader.reset();codeReader=null;}
-    scannerActivo=false; document.getElementById('scanner-overlay').style.display='none';
+    scannerActivo=false;
+    document.getElementById('scanner-overlay').style.display='none';
   }
   window.detenerScanner=detenerScanner;
 
-  // PROMO AUTOMATICA
-  // Cuando hay 3+ unidades normales del mismo ml, las convierte en promo
-  // preservando exactamente que receta/id va en cada lugar
-  function getPromoCfg(ml){
-    const p=window._PROMOS_TIENDA;
-    const defaults={235:{cantidad:3,precio:250},120:{cantidad:3,precio:150},29:{cantidad:3,precio:60}};
-    return (p&&p['p'+ml])||defaults[ml]||{cantidad:3,precio:60};
-  }
-
+  // ── PROMO AUTOMÁTICA ────────────────────────────────
   function verificarPromoAutomatica(){
-    [235,120,29].forEach(ml=>{
+    const mls=[...new Set(getProductos().map(p=>p.ml))];
+    mls.forEach(ml=>{
       const itemsML=carrito.filter(c=>!c.promo&&c.ml===ml);
       const totalUnd=itemsML.reduce((a,c)=>a+c.qty,0);
       const cfg=getPromoCfg(ml);
       if(totalUnd<cfg.cantidad)return;
       const grupos=Math.floor(totalUnd/cfg.cantidad);
-      const precio=cfg.precio;
-      const prodRef=PRODUCTOS.find(p=>p.ml===ml);
-      const normalU=prodRef?prodRef.precio:(ml===235?100:ml===120?60:25);
+      const precioUnit=getProductos().find(p=>p.ml===ml)?.precio||0;
       let porAsignar=grupos*cfg.cantidad;
       const lineas=[];
       for(const item of itemsML){
@@ -186,92 +202,30 @@
       }
       carrito=carrito.filter(c=>c.qty>0);
       const desc=lineas.map(l=>l.receta.split(' ')[0]+'x'+l.qty).join(', ');
-      carrito.push({
-        promo:'p'+ml,
-        nombre:'Promo '+(grupos>1?grupos+'x ':'')+cfg.cantidad+'x'+ml+'ml',
-        desglose:desc, ml, precio:precio*grupos,
-        precioUnitarioNormal:normalU, qty:grupos, lineas
-      });
-      toast('Promo '+ml+'ml aplicada! Recetas: '+desc);
+      carrito.push({promo:'p'+ml,nombre:'Promo '+cfg.cantidad+'x'+ml+'ml',desglose:desc,ml,
+        precio:cfg.precio*grupos,precioUnitarioNormal:precioUnit,qty:grupos,lineas});
+      toast('Promo '+ml+'ml aplicada: '+desc);
     });
   }
 
-  // AGREGAR PRODUCTO
+  // ── POS ─────────────────────────────────────────────
+  let activeFilter='';
   function addProducto(id){
-    const p=PRODUCTOS.find(x=>x.id===id); if(!p)return;
-    const stock=inventario[id]||0;
-    const enCarritoNormal=carrito.filter(c=>!c.promo&&c.id===id).reduce((a,c)=>a+c.qty,0);
+    const p=getProductos().find(x=>x.id===id); if(!p)return;
+    const stock=getStock(id);
+    const enCarrito=carrito.filter(c=>!c.promo&&c.id===id).reduce((a,c)=>a+c.qty,0);
     const enPromo=carrito.filter(c=>c.promo&&c.lineas).reduce((a,c)=>{
-      const l=c.lineas.find(x=>x.id===id);return a+(l?l.qty*c.qty:0);
-    },0);
-    const enCarrito=enCarritoNormal+enPromo;
-    if(stock<=enCarrito){toast('Sin stock para '+p.nombre,true);return;}
+      const l=c.lineas.find(x=>x.id===id);return a+(l?l.qty*c.qty:0);},0);
+    if(stock<=(enCarrito+enPromo)){toast('Sin stock para '+p.nombre,true);return;}
     const ex=carrito.find(c=>!c.promo&&c.id===id);
     if(ex)ex.qty++; else carrito.push({id,nombre:p.nombre,receta:p.receta,ml:p.ml,precio:p.precio,qty:1});
     verificarPromoAutomatica(); renderCarrito();
   }
   window.addProducto=addProducto;
 
-  // PROMO MANUAL
-  function addPromo(tipo){
-    const ml=tipo==='3x235'?235:120;
-    window._promoTipo=tipo; window._promoMl=ml;
-    const stockTotal=PRODUCTOS.filter(p=>p.ml===ml).reduce((a,p)=>a+(inventario[p.id]||0),0);
-    if(stockTotal<3){toast('Stock insuficiente para la promocion',true);return;}
-    document.getElementById('promo-titulo').textContent='Promo 3 salsas '+ml+' ml';
-    renderPromoSelects(ml);
-    document.getElementById('modal-promo').classList.add('open');
-  }
-  window.addPromo=addPromo;
-
-  function renderPromoSelects(ml){
-    const container=document.getElementById('promo-selects');
-    container.innerHTML=[1,2,3].map(n=>`
-      <div class="input-group">
-        <label>Frasco ${n}</label>
-        <select class="sel w100" id="promo-sel-${n}">
-          ${RECETAS.map(r=>{
-            const p=PRODUCTOS.find(x=>x.receta===r&&x.ml===ml);
-            const stock=p?(inventario[p.id]||0):0;
-            return '<option value="'+(p?p.id:'')+'" '+(stock<1?'disabled':'')+'>'+r+(stock<1?' (sin stock)':' ('+stock+' uds)')+'</option>';
-          }).join('')}
-        </select>
-      </div>`).join('');
-  }
-
-  function confirmarPromo(){
-    const ml=window._promoMl, tipo=window._promoTipo;
-    const ids=[1,2,3].map(n=>document.getElementById('promo-sel-'+n).value);
-    if(ids.some(id=>!id)){toast('Selecciona receta para todos los frascos',true);return;}
-    const conteoId={};
-    ids.forEach(id=>{conteoId[id]=(conteoId[id]||0)+1;});
-    for(const [id,qty] of Object.entries(conteoId)){
-      if((inventario[id]||0)<qty){
-        const p=PRODUCTOS.find(x=>x.id===id);
-        toast('Stock insuficiente de '+(p?p.nombre:id),true);return;
-      }
-    }
-    const promoCfgM=(window._PROMOS_TIENDA&&window._PROMOS_TIENDA['p'+ml])||{cantidad:3,precio:ml===235?250:ml===120?150:60};
-    const precio=promoCfgM.precio;
-    const normalU=PRODUCTOS.find(p=>p.ml===ml)?PRODUCTOS.find(p=>p.ml===ml).precio:ml===235?100:ml===120?60:25;
-    const lineasRaw=ids.map(id=>{const p=PRODUCTOS.find(x=>x.id===id);return{id,receta:p.receta,nombre:p.nombre,qty:1};});
-    const lineas=[];const seen={};
-    for(const l of lineasRaw){
-      if(seen[l.id]!==undefined)lineas[seen[l.id]].qty++;
-      else{seen[l.id]=lineas.length;lineas.push({...l});}
-    }
-    const desc=lineas.map(l=>l.receta.split(' ')[0]+'x'+l.qty).join(', ');
-    carrito.push({promo:tipo,nombre:'Promo 3x'+ml+'ml',desglose:desc,ml,precio,precioUnitarioNormal:normalU,qty:1,lineas});
-    cerrarModalPromo(); renderCarrito();
-    toast('Promo agregada: '+desc);
-  }
-  window.confirmarPromo=confirmarPromo;
-  function cerrarModalPromo(){document.getElementById('modal-promo').classList.remove('open');}
-  window.cerrarModalPromo=cerrarModalPromo;
-
   function scanAdd(){
     const q=document.getElementById('pos-scan').value.trim(); if(!q)return;
-    const p=PRODUCTOS.find(x=>x.codigo===q||x.nombre.toLowerCase().includes(q.toLowerCase())||x.id===q);
+    const p=getProductos().find(x=>x.codigo===q||x.nombre.toLowerCase().includes(q.toLowerCase())||x.id===q);
     if(!p)toast('No encontrado: '+q,true); else addProducto(p.id);
     document.getElementById('pos-scan').value='';
   }
@@ -285,13 +239,19 @@
   window.setFilter=setFilter;
 
   function renderProductGrid(){
-    let prods=PRODUCTOS;
-    if(activeFilter!==''){
-      if(typeof activeFilter==='number')prods=prods.filter(p=>p.ml===activeFilter);
-      else prods=prods.filter(p=>p.receta===activeFilter);
+    let prods=getProductos();
+    if(activeFilter) prods=prods.filter(p=>p.receta===activeFilter);
+    const grid=document.getElementById('products-grid');
+    if(!grid)return;
+    // Filtros dinámicos
+    const recetasActivas=[...new Set(getProductos().map(p=>p.receta))];
+    const filtrosEl=document.getElementById('picker-filters');
+    if(filtrosEl){
+      filtrosEl.innerHTML='<button class="filter-btn'+(activeFilter===''?' active':'')+'" onclick="setFilter(\'\',this)">Todos</button>'+
+        recetasActivas.map(r=>'<button class="filter-btn'+(activeFilter===r?' active':'')+'" onclick="setFilter(\''+r+'\',this)">'+r+'</button>').join('');
     }
-    document.getElementById('products-grid').innerHTML=prods.map(p=>{
-      const s=inventario[p.id]||0;
+    grid.innerHTML=prods.map(p=>{
+      const s=getStock(p.id);
       return '<button class="prod-btn'+(s<1?' sin-stock':'')+'" onclick="addProducto(\''+p.id+'\')">'+
         '<div class="p-receta">'+p.receta+'</div>'+
         '<div class="p-ml">'+p.ml+' ml</div>'+
@@ -309,16 +269,25 @@
     if(c.promo){
       const nuevo=c.qty+d;
       if(nuevo<1){carrito.splice(idx,1);}
-      else{const pcfg=(window._PROMOS_TIENDA&&window._PROMOS_TIENDA['p'+c.ml])||{precio:c.ml===235?250:c.ml===120?150:60};c.qty=nuevo;c.precio=pcfg.precio*nuevo;}
+      else{const pcfg=getPromoCfg(c.ml);c.qty=nuevo;c.precio=pcfg.precio*nuevo;}
     }else{
-      const stock=inventario[c.id]||0;
+      const stock=getStock(c.id);
       c.qty=Math.max(1,Math.min(c.qty+d,stock));
     }
     verificarPromoAutomatica(); renderCarrito();
   }
   window.cambiarQty=cambiarQty;
 
-  // DESCUENTO MAYOREO
+  function calcTotales(){
+    let sub=0,descPromo=0;
+    carrito.forEach(c=>{
+      if(c.promo){const sinPromo=c.precioUnitarioNormal*getPromoCfg(c.ml).cantidad*c.qty;sub+=sinPromo;descPromo+=sinPromo-c.precio;}
+      else{sub+=c.precio*c.qty;}
+    });
+    return{subtotal:sub,descPromo,total:sub-descPromo};
+  }
+
+  let descMayoreoTipo='pct',descMayoreoPct=0,descMayoreoPrecio=null;
   function actualizarDescMayoreo(){
     const tipo=document.getElementById('mayo-tipo').value;
     const valor=parseFloat(document.getElementById('mayo-valor').value)||0;
@@ -328,7 +297,6 @@
     renderCarrito();
   }
   window.actualizarDescMayoreo=actualizarDescMayoreo;
-
   function onMayoTipoChange(){
     const t=document.getElementById('mayo-tipo').value;
     document.getElementById('mayo-label').textContent=t==='pct'?'%':'$';
@@ -336,7 +304,6 @@
     actualizarDescMayoreo();
   }
   window.onMayoTipoChange=onMayoTipoChange;
-
   function limpiarMayoreo(){
     descMayoreoTipo='pct';descMayoreoPct=0;descMayoreoPrecio=null;
     document.getElementById('mayo-tipo').value='pct';
@@ -346,32 +313,10 @@
   }
   window.limpiarMayoreo=limpiarMayoreo;
 
-  // CALCULAR TOTALES
-  function calcTotales(){
-    let subtotal=0,descPromo=0;
-    carrito.forEach(c=>{
-      if(c.promo){
-        const sinPromo=c.precioUnitarioNormal*3*c.qty;
-        subtotal+=sinPromo; descPromo+=sinPromo-c.precio;
-      }else{subtotal+=c.precio*c.qty;}
-    });
-    const despuesPromo=subtotal-descPromo;
-    let descMayoreoVal=0,total=despuesPromo;
-    if(descMayoreoTipo==='pct'&&descMayoreoPct>0){
-      descMayoreoVal=Math.round(despuesPromo*descMayoreoPct/100);
-      total=despuesPromo-descMayoreoVal;
-    }else if(descMayoreoTipo==='precio'&&descMayoreoPrecio>0){
-      total=descMayoreoPrecio;
-      descMayoreoVal=Math.max(0,despuesPromo-descMayoreoPrecio);
-    }
-    return{subtotal,descPromo,descMayoreoVal,total:Math.max(0,total)};
-  }
-
-  // RENDER CARRITO
   function renderCarrito(){
     const el=document.getElementById('cart-items');
     if(!carrito.length){
-      el.innerHTML='<div class="cart-empty"><span style="font-size:26px">cart</span><span>Carrito vacio</span></div>';
+      el.innerHTML='<div class="cart-empty"><span>🛒</span><span>Carrito vacio</span></div>';
       document.getElementById('subtotal-txt').textContent='$0';
       document.getElementById('desc-promo-txt').textContent='-$0';
       document.getElementById('desc-mayo-row').style.display='none';
@@ -381,50 +326,39 @@
     }
     el.innerHTML=carrito.map((c,i)=>{
       if(c.promo){
-        return '<div class="cart-item">'+
-          '<div class="cart-item-name"><span class="promo-tag">PROMO</span> '+c.ml+'ml'+
-          '<div class="cart-desglose">'+c.desglose+'</div></div>'+
-          '<div class="cart-item-qty">'+
-            '<button class="qty-btn" onclick="cambiarQty('+i+',-1)">-</button>'+
-            '<span>'+c.qty+'</span>'+
-            '<button class="qty-btn" onclick="cambiarQty('+i+',1)">+</button>'+
-          '</div>'+
-          '<div class="cart-item-price">$'+c.precio+'</div>'+
-          '<button class="remove-btn" onclick="quitarItem('+i+')">x</button>'+
-        '</div>';
+        return '<div class="cart-item"><div class="cart-item-name"><span class="promo-tag">PROMO</span> '+c.ml+'ml<div class="cart-desglose">'+c.desglose+'</div></div>'+
+          '<div class="cart-item-qty"><button class="qty-btn" onclick="cambiarQty('+i+',-1)">-</button><span>'+c.qty+'</span><button class="qty-btn" onclick="cambiarQty('+i+',1)">+</button></div>'+
+          '<div class="cart-item-price">$'+c.precio+'</div><button class="remove-btn" onclick="quitarItem('+i+')">x</button></div>';
       }
-      return '<div class="cart-item">'+
-        '<div class="cart-item-name">'+c.nombre+'</div>'+
-        '<div class="cart-item-qty">'+
-          '<button class="qty-btn" onclick="cambiarQty('+i+',-1)">-</button>'+
-          '<span>'+c.qty+'</span>'+
-          '<button class="qty-btn" onclick="cambiarQty('+i+',1)">+</button>'+
-        '</div>'+
-        '<div class="cart-item-price">$'+c.precio*c.qty+'</div>'+
-        '<button class="remove-btn" onclick="quitarItem('+i+')">x</button>'+
-      '</div>';
+      return '<div class="cart-item"><div class="cart-item-name">'+c.nombre+'</div>'+
+        '<div class="cart-item-qty"><button class="qty-btn" onclick="cambiarQty('+i+',-1)">-</button><span>'+c.qty+'</span><button class="qty-btn" onclick="cambiarQty('+i+',1)">+</button></div>'+
+        '<div class="cart-item-price">$'+c.precio*c.qty+'</div><button class="remove-btn" onclick="quitarItem('+i+')">x</button></div>';
     }).join('');
-    const{subtotal,descPromo,descMayoreoVal,total}=calcTotales();
+    const{subtotal,descPromo,total}=calcTotales();
+    let descMayoreoVal=0,totalFinal=total;
+    if(descMayoreoTipo==='pct'&&descMayoreoPct>0){descMayoreoVal=Math.round(total*descMayoreoPct/100);totalFinal=total-descMayoreoVal;}
+    else if(descMayoreoTipo==='precio'&&descMayoreoPrecio>0){totalFinal=descMayoreoPrecio;descMayoreoVal=Math.max(0,total-descMayoreoPrecio);}
     document.getElementById('subtotal-txt').textContent='$'+subtotal;
     document.getElementById('desc-promo-txt').textContent='-$'+descPromo;
     const mayoRow=document.getElementById('desc-mayo-row');
     if(descMayoreoVal>0){
       mayoRow.style.display='flex';
       document.getElementById('desc-mayo-txt').textContent='-$'+descMayoreoVal;
-      document.getElementById('desc-mayo-lbl').textContent=
-        descMayoreoTipo==='pct'?'Desc. mayoreo ('+descMayoreoPct+'%)':'Precio negociado';
+      document.getElementById('desc-mayo-lbl').textContent=descMayoreoTipo==='pct'?'Desc. mayoreo ('+descMayoreoPct+'%)':'Precio negociado';
     }else{mayoRow.style.display='none';}
-    document.getElementById('total-txt').textContent='$'+total;
+    document.getElementById('total-txt').textContent='$'+totalFinal;
     document.getElementById('btn-cobrar').disabled=false;
+    window._totalFinalVenta=totalFinal; window._descMayoreoVal=descMayoreoVal;
   }
 
   function limpiarCarrito(){carrito=[];limpiarMayoreo();}
   window.limpiarCarrito=limpiarCarrito;
 
-  // PAGO
+  // ── PAGO ────────────────────────────────────────────
+  let metodoPago='efectivo',totalVenta=0;
   function abrirPago(){
     if(!carrito.length)return;
-    const{total}=calcTotales(); totalVenta=total;
+    totalVenta=window._totalFinalVenta||calcTotales().total;
     document.getElementById('m-total').textContent='$'+totalVenta;
     document.getElementById('tarjeta-total-txt').textContent='$'+totalVenta;
     document.getElementById('m-pago').value='';
@@ -454,7 +388,6 @@
     else{box.className='cambio-box';num.textContent='$'+cambio.toFixed(2);}
   }
   window.calcCambio=calcCambio;
-
   async function confirmarPago(){
     try{
       if(metodoPago==='efectivo'){
@@ -462,70 +395,47 @@
         if(pago<totalVenta){toast('Monto insuficiente',true);return;}
       }
       const cambio=metodoPago==='efectivo'?(parseFloat(document.getElementById('m-pago').value)||0)-totalVenta:0;
-      const{subtotal,descPromo,descMayoreoVal,total}=calcTotales();
-      const lineasTicket=[];
-      const movimientosInv=[];
+      const{subtotal,descPromo}=calcTotales();
+      const descMayoreoVal=window._descMayoreoVal||0;
+      const lineasTicket=[];const movInv=[];
       for(const c of carrito){
         if(!c.promo){
           lineasTicket.push({tipo:'normal',nombre:c.nombre,receta:c.receta,ml:c.ml,qty:c.qty,precioUnit:c.precio,subtotal:c.precio*c.qty});
-          movimientosInv.push({id:c.id,qty:c.qty});
+          movInv.push({id:c.id,qty:c.qty});
         }else{
-          lineasTicket.push({tipo:'promo',nombre:c.nombre,desglose:c.desglose||'',ml:c.ml,qty:c.qty,precioPromo:c.precio,precioNormal:(c.precioUnitarioNormal||0)*3*c.qty});
-          const lineas=c.lineas||[];
-          if(lineas.length>0){
-            for(const l of lineas){movimientosInv.push({id:l.id,qty:(l.qty||1)*c.qty});}
-          }else{
-            // Promo sin lineas definidas: descontar los primeros con stock del mismo ml
-            let rest=3*c.qty;
-            for(const p of PRODUCTOS.filter(x=>x.ml===c.ml)){
-              if(rest<=0)break;
-              const s=inventario[p.id]||0;
-              const t=Math.min(s,rest);
-              if(t>0){movimientosInv.push({id:p.id,qty:t});rest-=t;}
-            }
-          }
+          lineasTicket.push({tipo:'promo',nombre:c.nombre,desglose:c.desglose||'',ml:c.ml,qty:c.qty,precioPromo:c.precio,precioNormal:c.precioUnitarioNormal*getPromoCfg(c.ml).cantidad*c.qty});
+          for(const l of (c.lineas||[])){movInv.push({id:l.id,qty:l.qty*c.qty});}
         }
       }
-      for(const mov of movimientosInv){await ajustarStock(mov.id,-mov.qty);}
-      const infoMayoreo=descMayoreoVal>0?{tipo:descMayoreoTipo,pct:descMayoreoPct||null,precioNegociado:descMayoreoPrecio||null,descuento:descMayoreoVal}:null;
-      const entry={tipo:'venta',lineas:lineasTicket,subtotal,descPromo,descMayoreoVal,mayoreo:infoMayoreo,total,pago:metodoPago,cambio,fecha:new Date().toISOString()};
+      for(const mov of movInv)await ajustarStock(mov.id,-mov.qty);
+      const entry={tipo:'venta',lineas:lineasTicket,subtotal,descPromo,descMayoreoVal,total:totalVenta,pago:metodoPago,cambio,fecha:new Date().toISOString()};
       await registrarMovimiento(entry);
-      cerrarPago(); mostrarTicket(entry);
-      carrito=[]; limpiarMayoreo(); renderCarrito();
-    }catch(err){
-      toast('Error al procesar pago: '+err.message,true);
-      console.error('confirmarPago error:',err);
-    }
+      cerrarPago();
+      mostrarTicket(entry);
+      carrito=[];limpiarMayoreo();renderCarrito();
+    }catch(err){toast('Error al procesar: '+err.message,true);console.error(err);}
   }
   window.confirmarPago=confirmarPago;
 
-  // TICKET
   function mostrarTicket(venta){
     const d=new Date(venta.fecha);
     const fecha=d.toLocaleDateString('es-MX',{day:'2-digit',month:'short',year:'numeric'})+' '+d.toLocaleTimeString('es-MX',{hour:'2-digit',minute:'2-digit'});
     let itemsHtml='';
     (venta.lineas||[]).forEach(l=>{
-      if(l.tipo==='normal'){
-        itemsHtml+='<div class="ticket-row"><span>'+l.nombre+' x'+l.qty+'</span><span>$'+l.subtotal+'</span></div>';
-      }else{
-        itemsHtml+='<div class="ticket-row"><span>PROMO '+l.ml+'ml x'+l.qty+'</span><span>$'+l.precioPromo+'</span></div>';
-        itemsHtml+='<div class="ticket-row" style="font-size:10px;color:#888;padding-left:10px"><span>Recetas: '+l.desglose+'</span><span style="text-decoration:line-through">$'+l.precioNormal+'</span></div>';
-      }
+      if(l.tipo==='normal')itemsHtml+='<div class="ticket-row"><span>'+l.nombre+' x'+l.qty+'</span><span>$'+l.subtotal+'</span></div>';
+      else{itemsHtml+='<div class="ticket-row"><span>PROMO '+l.ml+'ml x'+l.qty+'</span><span>$'+l.precioPromo+'</span></div>';
+        itemsHtml+='<div class="ticket-row" style="font-size:10px;color:#888;padding-left:10px"><span>'+l.desglose+'</span><span style="text-decoration:line-through">$'+l.precioNormal+'</span></div>';}
     });
     let descHtml='';
     if(venta.descPromo>0)descHtml+='<div class="ticket-row" style="color:#27500A"><span>Ahorro promo</span><span>-$'+venta.descPromo+'</span></div>';
-    if(venta.descMayoreoVal>0){
-      const lbl=venta.mayoreo&&venta.mayoreo.tipo==='pct'?'Desc. mayoreo '+venta.mayoreo.pct+'%':'Precio negociado';
-      descHtml+='<div class="ticket-row" style="color:#1a3a7c"><span>'+lbl+'</span><span>-$'+venta.descMayoreoVal+'</span></div>';
-    }
+    if(venta.descMayoreoVal>0)descHtml+='<div class="ticket-row" style="color:#1a3a7c"><span>Desc. mayoreo</span><span>-$'+venta.descMayoreoVal+'</span></div>';
     const cambioLine=venta.pago==='efectivo'?'<div class="ticket-row"><span>Cambio:</span><span>$'+(venta.cambio||0).toFixed(2)+'</span></div>':'';
     document.getElementById('ticket-inner').innerHTML=
       '<div class="ticket-header"><div style="font-size:30px;margin-bottom:4px">🌶️</div><h2>Salsa Doña Metiche</h2><small>'+fecha+'</small></div>'+
       itemsHtml+'<hr class="ticket-div">'+descHtml+
       '<div class="ticket-row bold"><span>TOTAL</span><span>$'+venta.total+'</span></div>'+
       '<div class="ticket-row"><span>Pago:</span><span>'+(venta.pago==='tarjeta'?'Tarjeta':'Efectivo')+'</span></div>'+
-      cambioLine+
-      '<div class="ticket-footer">Gracias por su compra!<br>Salsa artesanal con amor</div>';
+      cambioLine+'<div class="ticket-footer">Gracias por su compra!<br>Salsa artesanal con amor</div>';
     document.getElementById('ticket-overlay').classList.add('open');
   }
   function cerrarTicket(){document.getElementById('ticket-overlay').classList.remove('open');}
@@ -538,12 +448,12 @@
   }
   window.imprimirTicket=imprimirTicket;
 
-  // ENTRADA
+  // ── ENTRADA ─────────────────────────────────────────
   function buscarEntrada(){
     const q=document.getElementById('entrada-scan').value.trim().toLowerCase();
-    const p=PRODUCTOS.find(x=>x.codigo===q||x.nombre.toLowerCase().includes(q)||x.id.toLowerCase()===q);
+    const p=getProductos().find(x=>x.codigo===q||x.nombre.toLowerCase().includes(q)||x.id.toLowerCase()===q);
     const el=document.getElementById('entrada-result');
-    if(p){entradaSel=p;document.getElementById('ent-nombre').textContent=p.nombre+' - stock: '+(inventario[p.id]||0)+' uds';document.getElementById('ent-codigo').textContent='Cod: '+p.codigo+' - $'+p.precio;el.classList.add('visible');}
+    if(p){entradaSel=p;document.getElementById('ent-nombre').textContent=p.nombre+' - stock: '+getStock(p.id)+' uds';document.getElementById('ent-codigo').textContent='Cod: '+p.codigo+' - $'+p.precio;el.classList.add('visible');}
     else{toast('Producto no encontrado',true);el.classList.remove('visible');}
   }
   window.buscarEntrada=buscarEntrada;
@@ -561,15 +471,21 @@
   function filtrarSel(){
     const r=document.getElementById('sel-receta').value;
     const sel=document.getElementById('sel-prod');
-    const f=r?PRODUCTOS.filter(p=>p.receta===r):PRODUCTOS;
-    sel.innerHTML='<option value="">Seleccionar...</option>'+f.map(p=>'<option value="'+p.id+'">'+p.nombre+' ('+(inventario[p.id]||0)+' uds)</option>').join('');
+    const prods=getProductos();
+    const f=r?prods.filter(p=>p.receta===r):prods;
+    sel.innerHTML='<option value="">Seleccionar...</option>'+f.map(p=>'<option value="'+p.id+'">'+p.nombre+' ('+getStock(p.id)+' uds)</option>').join('');
+    // Rellenar select de recetas
+    const selR=document.getElementById('sel-receta');
+    const recetasActivas=[...new Set(prods.map(p=>p.receta))];
+    const valorActual=selR.value;
+    selR.innerHTML='<option value="">Todas las recetas</option>'+recetasActivas.map(r=>'<option value="'+r+'" '+(r===valorActual?'selected':'')+'>'+r+'</option>').join('');
   }
   window.filtrarSel=filtrarSel;
   async function entradaManual(){
     const id=document.getElementById('sel-prod').value;
     if(!id){toast('Selecciona un producto',true);return;}
     const qty=parseInt(document.getElementById('sel-qty').value)||1;
-    const p=PRODUCTOS.find(x=>x.id===id);
+    const p=getProductos().find(x=>x.id===id);
     await ajustarStock(id,qty);
     await registrarMovimiento({tipo:'entrada',producto:p.nombre,receta:p.receta,ml:p.ml,cantidad:qty,fecha:new Date().toISOString()});
     toastExito('✅ +'+qty+' uds ingresadas','📦 '+p.nombre);
@@ -577,251 +493,57 @@
   }
   window.entradaManual=entradaManual;
 
-  // ENVIOS
-  const ESTATUS_ENVIO = [
-    {key:'pendiente', label:'🟡 Pendiente', color:'#e6a832'},
-    {key:'preparando', label:'📦 Preparando', color:'#1a3a7c'},
-    {key:'enviado', label:'🚚 Enviado', color:'#7a2a10'},
-    {key:'entregado', label:'✅ Entregado', color:'#27500A'},
-    {key:'cancelado', label:'❌ Cancelado', color:'#8B1A1A'}
-  ];
-
-  function getPedidosOnline(){
-    return historial.filter(h=>h.tipo==='venta' && h.canal==='tienda-online' && h.cliente);
-  }
-
-  function renderEnvios(){
-    const filtro=document.getElementById('envio-filtro')?document.getElementById('envio-filtro').value:'activos';
-    let pedidos=getPedidosOnline();
-
-    const totalPend=pedidos.filter(p=>!p.estatusEnvio || p.estatusEnvio==='pendiente').length;
-    const totalProc=pedidos.filter(p=>p.estatusEnvio==='preparando' || p.estatusEnvio==='enviado').length;
-    const totalEntregado=pedidos.filter(p=>p.estatusEnvio==='entregado').length;
-
-    const statsEl=document.getElementById('envios-stats');
-    if(statsEl){
-      statsEl.innerHTML=
-        '<div class="stat"><div class="stat-num">'+totalPend+'</div><div class="stat-lbl">Pendientes</div></div>'+
-        '<div class="stat"><div class="stat-num" style="color:var(--azul)">'+totalProc+'</div><div class="stat-lbl">En proceso</div></div>'+
-        '<div class="stat"><div class="stat-num" style="color:var(--verde)">'+totalEntregado+'</div><div class="stat-lbl">Entregados</div></div>'+
-        '<div class="stat"><div class="stat-num">'+pedidos.length+'</div><div class="stat-lbl">Total pedidos online</div></div>';
-    }
-
-    if(filtro==='activos'){
-      pedidos=pedidos.filter(p=>!p.estatusEnvio || (p.estatusEnvio!=='entregado' && p.estatusEnvio!=='cancelado'));
-    }
-
-    const lista=document.getElementById('envios-lista');
-    if(!lista)return;
-    if(!pedidos.length){
-      lista.innerHTML='<div class="card" style="text-align:center;padding:2rem;color:var(--txt3)">No hay pedidos en esta vista</div>';
-      return;
-    }
-
-    lista.innerHTML=pedidos.map(p=>{
-      const estatusActual=p.estatusEnvio||'pendiente';
-      const estInfo=ESTATUS_ENVIO.find(e=>e.key===estatusActual)||ESTATUS_ENVIO[0];
-      const d=new Date(p.fecha);
-      const f=d.toLocaleDateString('es-MX',{day:'2-digit',month:'short',year:'numeric'})+' '+d.toLocaleTimeString('es-MX',{hour:'2-digit',minute:'2-digit'});
-      const productos=(p.lineas||[]).map(l=>l.nombre+' x'+l.qty).join(', ');
-      const c=p.cliente;
-      return '<div class="card" style="padding:1rem 1.1rem">'+
-        '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-bottom:10px">'+
-          '<div>'+
-            '<div style="font-weight:600;font-size:14px">'+c.nombre+' '+c.apellidos+'</div>'+
-            '<div style="font-size:12px;color:var(--txt2)">'+f+' · $'+p.total+'</div>'+
-          '</div>'+
-          '<span class="tipo-badge" style="background:'+estInfo.color+'22;color:'+estInfo.color+';white-space:nowrap">'+estInfo.label+'</span>'+
-        '</div>'+
-        '<div style="font-size:12.5px;color:var(--txt2);margin-bottom:4px">📦 '+productos+'</div>'+
-        '<div style="font-size:12px;color:var(--txt3);margin-bottom:10px">📍 '+c.direccion+', '+c.colonia+', '+c.ciudad+', '+c.estado+' CP '+c.cp+'</div>'+
-        '<div style="display:flex;gap:8px;flex-wrap:wrap">'+
-          '<button class="btn btn-sm" onclick="abrirModalEnvio(\''+p._key+'\')">Ver / cambiar estatus</button>'+
-          '<button class="btn btn-sm" onclick="abrirWhatsApp(\''+p._key+'\')">💬 WhatsApp</button>'+
-        '</div>'+
-      '</div>';
-    }).join('');
-  }
-  window.renderEnvios=renderEnvios;
-
-  let envioModalKey=null;
-  function abrirModalEnvio(key){
-    envioModalKey=key;
-    const p=historial.find(h=>h._key===key);
-    if(!p)return;
-    const c=p.cliente;
-    const estatusActual=p.estatusEnvio||'pendiente';
-    const guia=p.guiaRastreo||'';
-    const paqueteria=p.paqueteria||'';
-    const productos=(p.lineas||[]).map(l=>'<div>• '+l.nombre+' x'+l.qty+'</div>').join('');
-
-    document.getElementById('envio-detalle-body').innerHTML=
-      '<div style="background:var(--bg);border-radius:var(--rsm);padding:12px 14px;margin-bottom:14px;font-size:13px;line-height:1.7">'+
-        '<strong>'+c.nombre+' '+c.apellidos+'</strong><br>'+
-        '📧 '+c.email+(c.telefono?'<br>📞 '+c.telefono:'')+'<br>'+
-        '📍 '+c.direccion+', '+c.colonia+'<br>'+c.ciudad+', '+c.estado+', CP '+c.cp+
-        (c.referencias?'<br><span style="color:var(--txt3)">Ref: '+c.referencias+'</span>':'')+
-      '</div>'+
-      '<div style="font-size:12.5px;margin-bottom:14px">'+productos+'</div>'+
-      '<div class="input-group">'+
-        '<label>Estatus del envío</label>'+
-        '<select class="sel w100" id="envio-estatus-select">'+
-          ESTATUS_ENVIO.map(e=>'<option value="'+e.key+'" '+(e.key===estatusActual?'selected':'')+'>'+e.label+'</option>').join('')+
-        '</select>'+
-      '</div>'+
-      '<div class="input-group">'+
-        '<label>Paquetería</label>'+
-        '<input type="text" id="envio-paqueteria-input" value="'+paqueteria+'" placeholder="Ej. Estafeta, DHL, FedEx"/>'+
-      '</div>'+
-      '<div class="input-group">'+
-        '<label>Guía de rastreo</label>'+
-        '<input type="text" id="envio-guia-input" value="'+guia+'" placeholder="Número de guía"/>'+
-      '</div>'+
-      '<button class="btn btn-g" style="width:100%;justify-content:center;padding:10px" onclick="guardarEstatusEnvio()">✓ Guardar y notificar al cliente</button>';
-
-    document.getElementById('modal-envio').classList.add('open');
-  }
-  window.abrirModalEnvio=abrirModalEnvio;
-
-  function cerrarModalEnvio(){document.getElementById('modal-envio').classList.remove('open');envioModalKey=null;}
-  window.cerrarModalEnvio=cerrarModalEnvio;
-
-  async function guardarEstatusEnvio(){
-    if(!envioModalKey)return;
-    const p=historial.find(h=>h._key===envioModalKey);
-    if(!p)return;
-
-    const nuevoEstatus=document.getElementById('envio-estatus-select').value;
-    const paqueteria=document.getElementById('envio-paqueteria-input').value.trim();
-    const guia=document.getElementById('envio-guia-input').value.trim();
-    const estatusAnterior=p.estatusEnvio||'pendiente';
-
-    await update(ref(db,'historial/'+envioModalKey),{
-      estatusEnvio:nuevoEstatus,
-      paqueteria,
-      guiaRastreo:guia
-    });
-
-    if(nuevoEstatus!==estatusAnterior){
-      await enviarNotificacionEmail(p,nuevoEstatus,paqueteria,guia);
-    }
-
-    toast('Estatus actualizado y cliente notificado');
-    cerrarModalEnvio();
-  }
-  window.guardarEstatusEnvio=guardarEstatusEnvio;
-
-  async function enviarNotificacionEmail(pedido,nuevoEstatus,paqueteria,guia){
-    if(!window.emailjs){toast('EmailJS no cargó, revisa tu conexión',true);return;}
-    const cfg=window._EMAILJS_CONFIG;
-    if(!cfg||cfg.serviceId==='TU_SERVICE_ID'){
-      toast('Configura EmailJS en el código para enviar notificaciones',true);
-      return;
-    }
-    const estInfo=ESTATUS_ENVIO.find(e=>e.key===nuevoEstatus);
-    const c=pedido.cliente;
-    const productos=(pedido.lineas||[]).map(l=>l.nombre+' x'+l.qty).join(', ');
-    const pedidoId=(pedido._key||'').slice(-8);
-    const fecha=new Date(pedido.fecha).toLocaleDateString('es-MX',{day:'2-digit',month:'long',year:'numeric'});
-    const lineasHtml=(pedido.lineas||[]).map(l=>`<tr><td style="padding:8px 0;border-bottom:1px solid #f0ede5">${l.nombre}</td><td style="padding:8px 0;text-align:center">×${l.qty||1}</td><td style="padding:8px 0;text-align:right">$${l.subtotal||0}</td></tr>`).join('');
-    const guiaHtml=guia?`<div style="background:#edf7e1;border-radius:6px;padding:16px;margin-top:18px"><div style="font-size:11px;text-transform:uppercase;color:#6B6862;margin-bottom:6px;font-weight:600">Guía de rastreo</div><div style="font-size:15px;font-weight:700;color:#27500A">${guia}</div><div style="font-size:12px;color:#6B6862;margin-top:4px">Paquetería: ${paqueteria||'Por confirmar'}</div></div>`:'';
-    const ticketHtml=`<div style="font-family:'Segoe UI',Arial,sans-serif;max-width:520px;margin:0 auto;background:#fff;border-radius:8px;overflow:hidden;border:1px solid #e8e3dc"><div style="background:#0A0A0A;padding:28px 32px;text-align:center"><div style="color:#D4621A;font-size:11px;letter-spacing:3px;text-transform:uppercase;margin-bottom:8px">Actualización de tu pedido</div><div style="color:#FAFAF8;font-size:22px;font-weight:600">Doña Metiche</div><div style="color:rgba(250,250,248,0.6);font-size:12px;margin-top:4px">${fecha} · Pedido #${pedidoId}</div></div><div style="padding:28px 32px"><div style="background:#fff4e6;border-radius:6px;padding:14px 18px;margin-bottom:22px;font-size:14px;color:#7a5a1a">Tu pedido cambió de estatus: <strong>${estInfo?estInfo.label.replace(/[^\w\s]/gi,'').trim():nuevoEstatus}</strong></div><table style="width:100%;border-collapse:collapse;margin-bottom:20px"><thead><tr><th style="text-align:left;font-size:11px;color:#6B6862;text-transform:uppercase;padding-bottom:8px;border-bottom:2px solid #e8e3dc">Producto</th><th style="text-align:center;font-size:11px;color:#6B6862;text-transform:uppercase;padding-bottom:8px;border-bottom:2px solid #e8e3dc">Cant.</th><th style="text-align:right;font-size:11px;color:#6B6862;text-transform:uppercase;padding-bottom:8px;border-bottom:2px solid #e8e3dc">Precio</th></tr></thead><tbody>${lineasHtml}</tbody></table><div style="display:flex;justify-content:space-between;font-size:18px;font-weight:700;border-top:2px solid #0A0A0A;padding-top:12px"><span>Total pagado</span><span>$${pedido.total}</span></div>${guiaHtml}<div style="background:#F3EFE7;border-radius:6px;padding:16px;margin-top:18px"><div style="font-size:11px;text-transform:uppercase;color:#6B6862;margin-bottom:8px;font-weight:600">Dirección de entrega</div><div style="font-size:13px;color:#1C1C1A;line-height:1.7">${c.nombre} ${c.apellidos||''}<br>${c.direccion||''}, ${c.colonia||''}<br>${c.ciudad||''}, ${c.estado||''}, CP ${c.cp||''}</div></div><p style="font-size:12px;color:#6B6862;margin-top:22px;text-align:center">¿Dudas? Contáctanos por WhatsApp.</p></div><div style="background:#1C1C1A;padding:16px 32px;text-align:center;font-size:11px;color:rgba(250,250,248,0.4)">Salsa Doña Metiche · Artesanal con amor 🌶️</div></div>`;
-    try{
-      await window.emailjs.send(cfg.serviceId,cfg.templateId,{
-        nombre:c.nombre,
-        pedido_id:pedidoId,
-        nuevo_estatus:estInfo?estInfo.label:nuevoEstatus,
-        guia:guia||'Aún no disponible',
-        paqueteria:paqueteria||'Por confirmar',
-        productos,
-        total:'$'+pedido.total,
-        to_email:c.email,
-        ticket_html:ticketHtml
-      });
-    }catch(err){
-      console.error('Error enviando email:',err);
-      toast('No se pudo enviar el correo de notificación',true);
-    }
-  }
-
-  function abrirWhatsApp(key){
-    const p=historial.find(h=>h._key===key);
-    if(!p)return;
-    const c=p.cliente;
-    if(!c.telefono){toast('Este cliente no dejó teléfono',true);return;}
-    const estatusActual=p.estatusEnvio||'pendiente';
-    const estInfo=ESTATUS_ENVIO.find(e=>e.key===estatusActual);
-    const productos=(p.lineas||[]).map(l=>l.nombre+' x'+l.qty).join(', ');
-    let msg='Hola '+c.nombre+'! Te escribimos de Salsa Doña Metiche sobre tu pedido ('+productos+'). ';
-    msg+='Estatus actual: '+(estInfo?estInfo.label.replace(/[^\w\s]/gi,'').trim():estatusActual)+'.';
-    if(p.guiaRastreo) msg+=' Guía de rastreo: '+p.guiaRastreo+(p.paqueteria?' ('+p.paqueteria+')':'')+'.';
-    const tel=c.telefono.replace(/\D/g,'');
-    const url='https://wa.me/'+tel+'?text='+encodeURIComponent(msg);
-    window.open(url,'_blank');
-  }
-  window.abrirWhatsApp=abrirWhatsApp;
-
-  // INVENTARIO
-  const TAG_CLASS={'Morita':'badge-morita','Habanero':'badge-habanero','Chile de arbol':'badge-arbol'};
+  // ── INVENTARIO ──────────────────────────────────────
   function renderInventario(){
+    const prods=getProductos();
     let total=0,bajo=0;
-    PRODUCTOS.forEach(p=>{const s=inventario[p.id]||0;total+=s;if(s<5)bajo++;});
-    const ventas=historial.filter(h=>h.tipo==='venta').reduce((a,h)=>a+(h.total||0),0);
-    document.getElementById('stats-row').innerHTML=
+    prods.forEach(p=>{const s=getStock(p.id);total+=s;if(s<5)bajo++;});
+    const ventas=Object.values(historial).filter(h=>h.tipo==='venta').reduce((a,h)=>a+(h.total||0),0);
+    const statsEl=document.getElementById('stats-row');
+    if(statsEl)statsEl.innerHTML=
       '<div class="stat"><div class="stat-num">'+total+'</div><div class="stat-lbl">Unidades en stock</div></div>'+
-      '<div class="stat"><div class="stat-num" style="color:'+(bajo>0?'var(--rojo)':'var(--verde)')+'">'+bajo+'</div><div class="stat-lbl">Stock bajo (&lt;5)</div></div>'+
+      '<div class="stat"><div class="stat-num" style="color:'+(bajo>0?'var(--rojo)':'var(--verde)')+'">'+bajo+'</div><div class="stat-lbl">Stock bajo</div></div>'+
       '<div class="stat"><div class="stat-num">$'+ventas.toLocaleString('es-MX')+'</div><div class="stat-lbl">Ventas totales</div></div>'+
-      '<div class="stat"><div class="stat-num">'+historial.filter(h=>h.tipo==='venta').length+'</div><div class="stat-lbl">Transacciones</div></div>';
-    document.getElementById('inv-grid').innerHTML=RECETAS.map(r=>{
-      const prods=PRODUCTOS.filter(p=>p.receta===r);
-      const tot=prods.reduce((a,p)=>a+(inventario[p.id]||0),0);
-      const tc=TAG_CLASS[r]||'badge-arbol';
-      return '<div class="inv-card"><div class="inv-card-head"><h3>'+r+'</h3><span class="badge '+tc+'">'+tot+' uds</span></div><div class="inv-rows">'+
-        prods.map(p=>{const s=inventario[p.id]||0;return '<div class="inv-row"><span>'+p.ml+' ml</span><span class="'+(s<5?'stock-low':'stock-ok')+'">'+s+'</span></div>';}).join('')+
+      '<div class="stat"><div class="stat-num">'+Object.values(historial).filter(h=>h.tipo==='venta').length+'</div><div class="stat-lbl">Transacciones</div></div>';
+    const recetasActivas=[...new Set(prods.map(p=>p.receta))];
+    const invGrid=document.getElementById('inv-grid');
+    if(invGrid)invGrid.innerHTML=recetasActivas.map(r=>{
+      const rProds=prods.filter(p=>p.receta===r);
+      const tot=rProds.reduce((a,p)=>a+getStock(p.id),0);
+      return '<div class="inv-card"><div class="inv-card-head"><h3>'+r+'</h3><span class="badge badge-gen">'+tot+' uds</span></div><div class="inv-rows">'+
+        rProds.map(p=>{const s=getStock(p.id);return '<div class="inv-row"><span>'+p.ml+' ml</span><span class="'+(s<5?'stock-low':'stock-ok')+'">'+s+'</span></div>';}).join('')+
         '</div></div>';
     }).join('');
   }
 
-  // HISTORIAL
+  // ── HISTORIAL ───────────────────────────────────────
   function renderHistorial(){
     const filtro=document.getElementById('hist-tipo').value;
-    const h=historial.filter(x=>!filtro||x.tipo===filtro);
+    const h=historialArr.filter(x=>!filtro||x.tipo===filtro);
     const body=document.getElementById('hist-body');
     if(!h.length){body.innerHTML='<tr><td colspan="5" style="text-align:center;padding:2rem;color:#aaa">Sin registros</td></tr>';return;}
     body.innerHTML=h.map(x=>{
       const d=new Date(x.fecha);
       const f=d.toLocaleDateString('es-MX',{day:'2-digit',month:'short'})+' '+d.toLocaleTimeString('es-MX',{hour:'2-digit',minute:'2-digit'});
-      if(x.tipo==='entrada'){
-        return '<tr><td><span class="tipo-badge tipo-entrada">Entrada</span></td>'+
-          '<td>'+x.producto+'<br><span style="font-size:11px;color:var(--txt2)">'+(x.receta||'')+' '+(x.ml||'')+'ml</span></td>'+
-          '<td>+'+x.cantidad+' uds</td><td>-</td><td>'+f+'</td></tr>';
-      }
+      if(x.tipo==='entrada')return'<tr><td><span class="tipo-badge tipo-entrada">Entrada</span></td><td>'+x.producto+'<br><span style="font-size:11px;color:var(--txt2)">'+(x.receta||'')+' '+(x.ml||'')+'ml</span></td><td>+'+x.cantidad+' uds</td><td>-</td><td>'+f+'</td></tr>';
+      if(x.tipo==='merma'){const mot={caducado:'Caducado',robo:'Robo',regalo:'Regalo',dano:'Dano',otro:'Otro'};return'<tr><td><span class="tipo-badge tipo-merma">Merma</span></td><td>'+x.producto+'<br><span style="font-size:11px;color:var(--txt2)">'+(mot[x.motivo]||x.motivo)+(x.nota?' - '+x.nota:'')+'</span></td><td style="color:var(--rojo)">-'+x.cantidad+' uds</td><td>-</td><td>'+f+'</td></tr>';}
       let det='';
-      if(x.lineas&&x.lineas.length){
-        det=x.lineas.map(l=>{
-          if(l.tipo==='normal')return '<div>• '+l.nombre+' x'+l.qty+' — $'+l.subtotal+'</div>';
-          return '<div>• PROMO '+l.ml+'ml x'+l.qty+' — $'+l.precioPromo+'<br><span style="font-size:10px;color:var(--txt3);padding-left:8px">Recetas: '+l.desglose+'</span></div>';
-        }).join('');
-      }else{det='<div>'+(x.detalle||'-')+'</div>';}
+      if(x.lineas&&x.lineas.length)det=x.lineas.map(l=>{if(l.tipo==='normal')return'<div>• '+l.nombre+' x'+l.qty+' - $'+l.subtotal+'</div>';return'<div>• PROMO '+l.ml+'ml x'+l.qty+' - $'+l.precioPromo+'<br><span style="font-size:10px;color:var(--txt3);padding-left:8px">'+l.desglose+'</span></div>';}).join('');
+      else det='<div>'+(x.detalle||'-')+'</div>';
       if(x.mayoreo)det+='<div style="color:var(--azul);font-size:11px">Mayoreo: -$'+x.descMayoreoVal+'</div>';
       const cls=x.pago==='tarjeta'?'tipo-venta-tj':'tipo-venta-ef';
-      return '<tr><td><span class="tipo-badge '+cls+'">Venta</span></td>'+
-        '<td style="font-size:12px;line-height:1.6">'+det+'</td>'+
-        '<td style="color:var(--rojo);font-weight:600">$'+x.total+'</td>'+
-        '<td>'+(x.pago==='tarjeta'?'Tarjeta':'Efectivo')+'</td><td>'+f+'</td></tr>';
+      return'<tr><td><span class="tipo-badge '+cls+'">Venta</span></td><td style="font-size:12px;line-height:1.6">'+det+'</td><td style="color:var(--rojo);font-weight:600">$'+x.total+'</td><td>'+(x.pago==='tarjeta'?'Tarjeta':'Efectivo')+'</td><td>'+f+'</td></tr>';
     }).join('');
   }
   window.renderHistorial=renderHistorial;
-
   function exportarCSV(){
-    if(!historial.length){toast('Sin datos',true);return;}
+    if(!historialArr.length){toast('Sin datos',true);return;}
     const rows=[['Tipo','Detalle','Receta','ml','Cantidad','Total','Pago','Fecha']];
-    historial.forEach(x=>{
-      if(x.tipo==='entrada'){rows.push(['entrada',x.producto,x.receta||'',x.ml||'',x.cantidad,'','',new Date(x.fecha).toLocaleString('es-MX')]);}
-      else{
-        (x.lineas||[]).forEach(l=>{rows.push(['venta',l.nombre||(l.desglose||''),l.receta||l.desglose||'',l.ml||'',l.qty,x.total,x.pago,new Date(x.fecha).toLocaleString('es-MX')]);});
-        if(!(x.lineas||[]).length)rows.push(['venta',x.detalle||'','','','',x.total,x.pago,new Date(x.fecha).toLocaleString('es-MX')]);
-      }
+    historialArr.forEach(x=>{
+      if(x.tipo==='entrada')rows.push(['entrada',x.producto,x.receta||'',x.ml||'',x.cantidad,'','',new Date(x.fecha).toLocaleString('es-MX')]);
+      else if(x.tipo==='merma')rows.push(['merma',x.producto,x.receta||'',x.ml||'',x.cantidad,'','',new Date(x.fecha).toLocaleString('es-MX')]);
+      else{(x.lineas||[]).forEach(l=>rows.push(['venta',l.nombre,l.receta||l.desglose||'',l.ml||'',l.qty,x.total,x.pago,new Date(x.fecha).toLocaleString('es-MX')]));
+        if(!(x.lineas||[]).length)rows.push(['venta',x.detalle||'','','','',x.total,x.pago,new Date(x.fecha).toLocaleString('es-MX')]);}
     });
     const a=document.createElement('a');
     a.href='data:text/csv;charset=utf-8,\uFEFF'+encodeURIComponent(rows.map(r=>r.join(',')).join('\n'));
@@ -829,157 +551,301 @@
   }
   window.exportarCSV=exportarCSV;
 
-  // GRAFICAS
-  const RECETA_COLORS={'Morita':'#e07b5c','Habanero':'#e6a832','Chile de arbol':'#79b840'};
+  // ── GRÁFICAS ────────────────────────────────────────
   function renderGraficas(){
-    const ventas=historial.filter(h=>h.tipo==='venta');
+    const ventas=historialArr.filter(h=>h.tipo==='venta');
     const totalIngs=ventas.reduce((a,v)=>a+(v.total||0),0);
     const totalT=ventas.length;
-    const totalU=ventas.reduce((a,v)=>a+(v.lineas||[]).reduce((b,l)=>b+(l.qty||0)*(l.tipo==='promo'?3:1),0),0);
+    const totalU=ventas.reduce((a,v)=>a+(v.lineas||[]).reduce((b,l)=>b+(l.qty||0)*(l.tipo==='promo'?getPromoCfg(l.ml).cantidad:1),0),0);
     const ticket=totalT>0?(totalIngs/totalT).toFixed(0):0;
-    document.getElementById('graf-stats').innerHTML=
-      '<div class="stat"><div class="stat-num">$'+totalIngs.toLocaleString('es-MX')+'</div><div class="stat-lbl">Ingresos totales</div></div>'+
+    const grafStats=document.getElementById('graf-stats');
+    if(grafStats)grafStats.innerHTML='<div class="stat"><div class="stat-num">$'+totalIngs.toLocaleString('es-MX')+'</div><div class="stat-lbl">Ingresos totales</div></div>'+
       '<div class="stat"><div class="stat-num">'+totalT+'</div><div class="stat-lbl">Ventas</div></div>'+
       '<div class="stat"><div class="stat-num">'+totalU+'</div><div class="stat-lbl">Unidades vendidas</div></div>'+
       '<div class="stat"><div class="stat-num">$'+ticket+'</div><div class="stat-lbl">Ticket promedio</div></div>';
-    const byProd={},byMl={235:0,120:0,29:0},byReceta={},byPago={efectivo:0,tarjeta:0};
-    PRODUCTOS.forEach(p=>{byProd[p.id]=0;byReceta[p.receta]=byReceta[p.receta]||0;});
+    const prods=getProductos();
+    const byProd={},byMl={},byReceta={},byPago={efectivo:0,tarjeta:0};
+    prods.forEach(p=>{byProd[p.id]=0;byReceta[p.receta]=byReceta[p.receta]||0;});
     ventas.forEach(v=>{
-      (v.lineas||[]).forEach(l=>{
-        if(l.tipo==='normal'){
-          const p=PRODUCTOS.find(x=>x.nombre===l.nombre);
-          if(p){byProd[p.id]+=l.qty;byMl[p.ml]=(byMl[p.ml]||0)+l.qty;byReceta[p.receta]=(byReceta[p.receta]||0)+(l.subtotal||0);}
-        }else{byMl[l.ml]=(byMl[l.ml]||0)+3*l.qty;}
-      });
+      (v.lineas||[]).forEach(l=>{if(l.tipo==='normal'){const p=prods.find(x=>x.nombre===l.nombre);if(p){byProd[p.id]=(byProd[p.id]||0)+l.qty;byMl[p.ml]=(byMl[p.ml]||0)+l.qty;byReceta[p.receta]=(byReceta[p.receta]||0)+(l.subtotal||0);}}else{byMl[l.ml]=(byMl[l.ml]||0)+getPromoCfg(l.ml).cantidad*l.qty;}});
       if(v.pago==='tarjeta')byPago.tarjeta+=v.total||0;else byPago.efectivo+=v.total||0;
     });
+    const recetasActivas=[...new Set(prods.map(p=>p.receta))];
+    const COLORS=['#e07b5c','#e6a832','#79b840','#6a7fc1','#c45e8a','#5ec4b9'];
     function mkChart(id,type,labels,data,colors,opts={}){
-      const ctx=document.getElementById(id).getContext('2d');
+      const ctx=document.getElementById(id);if(!ctx)return;
+      const c=ctx.getContext('2d');
       if(chartInstances[id])chartInstances[id].destroy();
-      chartInstances[id]=new Chart(ctx,{type,data:{labels,datasets:[{data,backgroundColor:colors,borderColor:'#fff',borderWidth:2,...(type==='bar'?{borderRadius:6,borderSkipped:false}:{})}]},options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:type!=='bar',labels:{font:{size:11},padding:10}}},...opts}});
+      chartInstances[id]=new Chart(c,{type,data:{labels,datasets:[{data,backgroundColor:colors,borderColor:'#fff',borderWidth:2,...(type==='bar'?{borderRadius:6,borderSkipped:false}:{})}]},options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:type!=='bar',labels:{font:{size:11},padding:10}}},...opts}});
     }
-    mkChart('chart-productos','bar',PRODUCTOS.map(p=>p.receta.split(' ')[0]+' '+p.ml+'ml'),PRODUCTOS.map(p=>byProd[p.id]||0),PRODUCTOS.map(p=>RECETA_COLORS[p.receta]),{plugins:{legend:{display:false}},scales:{y:{beginAtZero:true,ticks:{stepSize:1}}}});
-    mkChart('chart-ml','doughnut',['235 ml','120 ml','29 ml'],[byMl[235],byMl[120],byMl[29]],['#8B1A1A','#e6a832','#79b840']);
-    mkChart('chart-receta','bar',RECETAS,RECETAS.map(r=>byReceta[r]||0),['#e07b5c','#e6a832','#79b840'],{plugins:{legend:{display:false}},scales:{y:{beginAtZero:true}}});
+    mkChart('chart-productos','bar',prods.map(p=>p.receta.split(' ')[0]+' '+p.ml+'ml'),prods.map(p=>byProd[p.id]||0),prods.map((_,i)=>COLORS[i%COLORS.length]),{plugins:{legend:{display:false}},scales:{y:{beginAtZero:true,ticks:{stepSize:1}}}});
+    const mlKeys=Object.keys(byMl);mkChart('chart-ml','doughnut',mlKeys.map(m=>m+'ml'),mlKeys.map(m=>byMl[m]),mlKeys.map((_,i)=>COLORS[i%COLORS.length]));
+    mkChart('chart-receta','bar',recetasActivas,recetasActivas.map(r=>byReceta[r]||0),recetasActivas.map((_,i)=>COLORS[i%COLORS.length]),{plugins:{legend:{display:false}},scales:{y:{beginAtZero:true}}});
     mkChart('chart-pago','pie',['Efectivo','Tarjeta'],[byPago.efectivo,byPago.tarjeta],['#27500A','#1a3a7c']);
   }
 
-  // CONFIG
-  function renderConfig(){
-    const container=document.getElementById('config-tabla');
-    let html='';
-    RECETAS.forEach(r=>{
-      const prods=PRODUCTOS.filter(p=>p.receta===r);
-      html+='<div class="cfg-receta-label">'+r+'</div>';
-      prods.forEach(p=>{
-        html+='<div class="cfg-row"><div class="cfg-nombre">'+p.ml+' ml <span class="cfg-id">'+p.id+'</span></div>'+
-          '<div class="cfg-input-row">'+
-          '<input type="text" class="cfg-input" id="cfg-codigo-'+p.id+'" value="'+p.codigo+'" placeholder="Codigo de barras"/>'+
-          '<button class="btn btn-sm" onclick="iniciarScanner(\'cfg-codigo-'+p.id+'\')">📷</button>'+
-          '</div></div>';
-      });
-    });
-    container.innerHTML=html;
-  }
-  function guardarConfig(){document.getElementById('modal-confirm').classList.add('open');}
-  window.guardarConfig=guardarConfig;
-  function cerrarConfirm(){document.getElementById('modal-confirm').classList.remove('open');}
-  window.cerrarConfirm=cerrarConfirm;
-  async function confirmarGuardarConfig(){
-    cerrarConfirm();
-    const codigos={};
-    PRODUCTOS.forEach(p=>{const input=document.getElementById('cfg-codigo-'+p.id);if(input&&input.value.trim())codigos[p.id]=input.value.trim();});
-    await set(ref(db,'config/codigos'),codigos);
-    toast('Codigos guardados en todos los dispositivos');
-  }
-  window.confirmarGuardarConfig=confirmarGuardarConfig;
-
-  // RESET INVENTARIO
-  function resetInventario(){document.getElementById('modal-reset').classList.add('open');}
-  window.resetInventario=resetInventario;
-  function cerrarReset(){document.getElementById('modal-reset').classList.remove('open');}
-  window.cerrarReset=cerrarReset;
-  async function confirmarReset(){
-    cerrarReset();
-    const ceros={};
-    PRODUCTOS.forEach(p=>{ceros[p.id]=0;});
-    await set(ref(db,'inventario'),ceros);
-    toast('Inventario reiniciado a cero en todos los dispositivos');
-  }
-  window.confirmarReset=confirmarReset;
-
-  // TOAST EXITO (notificacion entrada con banner llamativo)
-  function toastExito(titulo, subtitulo){
-    const el=document.getElementById('toast-exito');
-    document.getElementById('te-titulo').textContent=titulo;
-    document.getElementById('te-sub').textContent=subtitulo;
-    el.classList.add('show');
-    clearTimeout(window._teTimer);
-    window._teTimer=setTimeout(()=>el.classList.remove('show'),3500);
-  }
-
-  // MERMAS
-  let mermaSel=null;
-  function abrirMermas(){
-    document.getElementById('tab-mermas-panel').style.display='';
-    document.getElementById('merma-receta').value='';
-    document.getElementById('merma-prod').innerHTML='<option value="">Seleccionar...</option>';
-    document.getElementById('merma-qty').value='1';
-    document.getElementById('merma-motivo').value='caducado';
-    document.getElementById('merma-nota').value='';
-  }
-  window.abrirMermas=abrirMermas;
-
+  // ── MERMAS ──────────────────────────────────────────
   function filtrarMerma(){
     const r=document.getElementById('merma-receta').value;
     const sel=document.getElementById('merma-prod');
-    const f=r?PRODUCTOS.filter(p=>p.receta===r):PRODUCTOS;
-    sel.innerHTML='<option value="">Seleccionar...</option>'+
-      f.map(p=>'<option value="'+p.id+'">'+p.nombre+' ('+(inventario[p.id]||0)+' uds)</option>').join('');
+    const prods=getProductos();const f=r?prods.filter(p=>p.receta===r):prods;
+    sel.innerHTML='<option value="">Seleccionar...</option>'+f.map(p=>'<option value="'+p.id+'">'+p.nombre+' ('+getStock(p.id)+' uds)</option>').join('');
+    const selR=document.getElementById('merma-receta');
+    const recetasActivas=[...new Set(prods.map(p=>p.receta))];
+    const valorActual=selR.value;
+    selR.innerHTML='<option value="">Todas</option>'+recetasActivas.map(r=>'<option value="'+r+'" '+(r===valorActual?'selected':'')+'>'+r+'</option>').join('');
   }
   window.filtrarMerma=filtrarMerma;
-
   async function registrarMerma(){
     const id=document.getElementById('merma-prod').value;
     if(!id){toast('Selecciona un producto',true);return;}
     const qty=parseInt(document.getElementById('merma-qty').value)||1;
     const motivo=document.getElementById('merma-motivo').value;
     const nota=document.getElementById('merma-nota').value.trim();
-    const p=PRODUCTOS.find(x=>x.id===id);
-    const stock=inventario[id]||0;
+    const p=getProductos().find(x=>x.id===id);
+    const stock=getStock(id);
     if(qty>stock){toast('Solo hay '+stock+' uds en stock',true);return;}
     await ajustarStock(id,-qty);
-    await registrarMovimiento({
-      tipo:'merma',producto:p.nombre,receta:p.receta,ml:p.ml,
-      cantidad:qty,motivo,nota,fecha:new Date().toISOString()
-    });
+    await registrarMovimiento({tipo:'merma',producto:p.nombre,receta:p.receta,ml:p.ml,cantidad:qty,motivo,nota,fecha:new Date().toISOString()});
     toast('Merma registrada: -'+qty+' uds de '+p.nombre+' ('+motivo+')');
     filtrarMerma();
   }
   window.registrarMerma=registrarMerma;
-
   function renderMermas(){
-    const h=historial.filter(x=>x.tipo==='merma');
-    const body=document.getElementById('merma-hist-body');
-    if(!body)return;
+    const h=historialArr.filter(x=>x.tipo==='merma');
+    const body=document.getElementById('merma-hist-body');if(!body)return;
     if(!h.length){body.innerHTML='<tr><td colspan="5" style="text-align:center;padding:1.5rem;color:#aaa">Sin mermas registradas</td></tr>';return;}
+    const mot={caducado:'🗓️ Caducado',robo:'🚨 Robo',regalo:'🎁 Regalo',dano:'💥 Dano',otro:'📝 Otro'};
     body.innerHTML=h.map(x=>{
       const d=new Date(x.fecha);
       const f=d.toLocaleDateString('es-MX',{day:'2-digit',month:'short'})+' '+d.toLocaleTimeString('es-MX',{hour:'2-digit',minute:'2-digit'});
-      const mot={caducado:'🗓️ Caducado',robo:'🚨 Robo',regalo:'🎁 Regalo/Muestra',dano:'💥 Dano',otro:'📝 Otro'};
-      return '<tr><td>'+p(mot[x.motivo]||x.motivo)+'</td><td>'+x.producto+'</td><td style="color:var(--rojo);font-weight:600">-'+x.cantidad+' uds</td><td style="font-size:11px;color:var(--txt2)">'+(x.nota||'-')+'</td><td>'+f+'</td></tr>';
-      function p(v){return '<span style="white-space:nowrap">'+v+'</span>';}
+      return'<tr><td>'+(mot[x.motivo]||x.motivo)+'</td><td>'+x.producto+'</td><td style="color:var(--rojo);font-weight:600">-'+x.cantidad+' uds</td><td style="font-size:11px;color:var(--txt2)">'+(x.nota||'-')+'</td><td>'+f+'</td></tr>';
     }).join('');
   }
 
-  // INIT
-  document.addEventListener('DOMContentLoaded',()=>{
-    iniciarSuscripciones(); renderProductGrid(); renderCarrito();
+  // ── ENVIOS ──────────────────────────────────────────
+  const ESTATUS_ENVIO=[
+    {key:'pendiente',label:'🟡 Pendiente',color:'#e6a832'},
+    {key:'preparando',label:'📦 Preparando',color:'#1a3a7c'},
+    {key:'enviado',label:'🚚 Enviado',color:'#7a2a10'},
+    {key:'entregado',label:'✅ Entregado',color:'#27500A'},
+    {key:'cancelado',label:'❌ Cancelado',color:'#8B1A1A'}
+  ];
+  function renderEnvios(){
+    const filtro=document.getElementById('envio-filtro')?document.getElementById('envio-filtro').value:'activos';
+    let pedidos=historialArr.filter(h=>h.tipo==='venta'&&h.canal==='tienda-online'&&h.cliente);
+    const totalPend=pedidos.filter(p=>!p.estatusEnvio||p.estatusEnvio==='pendiente').length;
+    const totalProc=pedidos.filter(p=>p.estatusEnvio==='preparando'||p.estatusEnvio==='enviado').length;
+    const totalEnt=pedidos.filter(p=>p.estatusEnvio==='entregado').length;
+    const statsEl=document.getElementById('envios-stats');
+    if(statsEl)statsEl.innerHTML='<div class="stat"><div class="stat-num">'+totalPend+'</div><div class="stat-lbl">Pendientes</div></div>'+
+      '<div class="stat"><div class="stat-num" style="color:var(--azul)">'+totalProc+'</div><div class="stat-lbl">En proceso</div></div>'+
+      '<div class="stat"><div class="stat-num" style="color:var(--verde)">'+totalEnt+'</div><div class="stat-lbl">Entregados</div></div>'+
+      '<div class="stat"><div class="stat-num">'+pedidos.length+'</div><div class="stat-lbl">Total online</div></div>';
+    if(filtro==='activos')pedidos=pedidos.filter(p=>!p.estatusEnvio||(p.estatusEnvio!=='entregado'&&p.estatusEnvio!=='cancelado'));
+    const lista=document.getElementById('envios-lista');if(!lista)return;
+    if(!pedidos.length){lista.innerHTML='<div class="card" style="text-align:center;padding:2rem;color:var(--txt3)">No hay pedidos en esta vista</div>';return;}
+    lista.innerHTML=pedidos.map(p=>{
+      const est=ESTATUS_ENVIO.find(e=>e.key===(p.estatusEnvio||'pendiente'))||ESTATUS_ENVIO[0];
+      const d=new Date(p.fecha);const f=d.toLocaleDateString('es-MX',{day:'2-digit',month:'short',year:'numeric'})+' '+d.toLocaleTimeString('es-MX',{hour:'2-digit',minute:'2-digit'});
+      const c=p.cliente;const prods=(p.lineas||[]).map(l=>l.nombre+' x'+l.qty).join(', ');
+      return'<div class="card" style="padding:1rem 1.1rem">'+
+        '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-bottom:10px">'+
+        '<div><div style="font-weight:600;font-size:14px">'+c.nombre+' '+c.apellidos+'</div><div style="font-size:12px;color:var(--txt2)">'+f+' · $'+p.total+'</div></div>'+
+        '<span class="tipo-badge" style="background:'+est.color+'22;color:'+est.color+';white-space:nowrap">'+est.label+'</span></div>'+
+        '<div style="font-size:12.5px;color:var(--txt2);margin-bottom:4px">📦 '+prods+'</div>'+
+        '<div style="font-size:12px;color:var(--txt3);margin-bottom:10px">📍 '+c.direccion+', '+c.colonia+', '+c.ciudad+', '+c.estado+' CP '+c.cp+'</div>'+
+        '<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn btn-sm" onclick="abrirModalEnvio(\''+p._key+'\')">Ver / cambiar estatus</button>'+
+        '<button class="btn btn-sm" onclick="abrirWhatsApp(\''+p._key+'\')">💬 WhatsApp</button></div></div>';
+    }).join('');
+  }
+  window.renderEnvios=renderEnvios;
+  function abrirModalEnvio(key){
+    envioModalKey=key;
+    const p=historialArr.find(h=>h._key===key);if(!p)return;
+    const c=p.cliente;const est=p.estatusEnvio||'pendiente';
+    const prods=(p.lineas||[]).map(l=>'<div>• '+l.nombre+' x'+l.qty+'</div>').join('');
+    document.getElementById('envio-detalle-body').innerHTML=
+      '<div style="background:var(--bg);border-radius:var(--rsm);padding:12px 14px;margin-bottom:14px;font-size:13px;line-height:1.7">'+
+      '<strong>'+c.nombre+' '+c.apellidos+'</strong><br>📧 '+c.email+(c.telefono?'<br>📞 '+c.telefono:'')+'<br>'+
+      '📍 '+c.direccion+', '+c.colonia+'<br>'+c.ciudad+', '+c.estado+', CP '+c.cp+(c.referencias?'<br>Ref: '+c.referencias:'')+'</div>'+
+      '<div style="font-size:12.5px;margin-bottom:14px">'+prods+'</div>'+
+      '<div class="input-group"><label>Estatus del envio</label>'+
+      '<select class="sel w100" id="envio-estatus-select">'+ESTATUS_ENVIO.map(e=>'<option value="'+e.key+'" '+(e.key===est?'selected':'')+'>'+e.label+'</option>').join('')+'</select></div>'+
+      '<div class="input-group"><label>Paqueteria</label><input type="text" id="envio-paqueteria-input" value="'+(p.paqueteria||'')+'" placeholder="Ej. Estafeta, DHL"/></div>'+
+      '<div class="input-group"><label>Guia de rastreo</label><input type="text" id="envio-guia-input" value="'+(p.guiaRastreo||'')+'" placeholder="Numero de guia"/></div>'+
+      '<button class="btn btn-g" style="width:100%;justify-content:center;padding:10px" onclick="guardarEstatusEnvio()">✓ Guardar y notificar al cliente</button>';
+    document.getElementById('modal-envio').classList.add('open');
+  }
+  window.abrirModalEnvio=abrirModalEnvio;
+  function cerrarModalEnvio(){document.getElementById('modal-envio').classList.remove('open');envioModalKey=null;}
+  window.cerrarModalEnvio=cerrarModalEnvio;
+  async function guardarEstatusEnvio(){
+    if(!envioModalKey)return;
+    const p=historialArr.find(h=>h._key===envioModalKey);if(!p)return;
+    const nuevoEstatus=document.getElementById('envio-estatus-select').value;
+    const paqueteria=document.getElementById('envio-paqueteria-input').value.trim();
+    const guia=document.getElementById('envio-guia-input').value.trim();
+    const estatusAnterior=p.estatusEnvio||'pendiente';
+    await update(ref(db,'historial/'+envioModalKey),{estatusEnvio:nuevoEstatus,paqueteria,guiaRastreo:guia});
+    if(nuevoEstatus!==estatusAnterior)await enviarNotificacionEmail(p,nuevoEstatus,paqueteria,guia);
+    toast('Estatus actualizado y cliente notificado');cerrarModalEnvio();
+  }
+  window.guardarEstatusEnvio=guardarEstatusEnvio;
+  async function enviarNotificacionEmail(pedido,nuevoEstatus,paqueteria,guia){
+    if(!window.emailjs)return;
+    const cfg=window._EMAILJS_CONFIG;
+    if(!cfg||cfg.serviceId==='TU_SERVICE_ID')return;
+    const estInfo=ESTATUS_ENVIO.find(e=>e.key===nuevoEstatus);
+    const c=pedido.cliente;
+    const productos=(pedido.lineas||[]).map(l=>l.nombre+' x'+l.qty).join(', ');
+    const pedidoId=(pedido._key||'').slice(-8);
+    try{await window.emailjs.send(cfg.serviceId,cfg.templateId,{nombre:c.nombre,pedido_id:pedidoId,nuevo_estatus:estInfo?estInfo.label:nuevoEstatus,guia:guia||'Aun no disponible',paqueteria:paqueteria||'Por confirmar',productos,total:'$'+pedido.total,to_email:c.email,ticket_html:'<p>Tu pedido #'+pedidoId+' cambio de estatus a: <strong>'+(estInfo?estInfo.label:nuevoEstatus)+'</strong></p>'+(guia?'<p>Guia: '+guia+' ('+paqueteria+')</p>':'')});}
+    catch(err){console.error('Error email:',err);toast('No se pudo enviar correo de notificacion',true);}
+  }
+  function abrirWhatsApp(key){
+    const p=historialArr.find(h=>h._key===key);if(!p)return;
+    const c=p.cliente;if(!c.telefono){toast('Este cliente no dejo telefono',true);return;}
+    const est=ESTATUS_ENVIO.find(e=>e.key===(p.estatusEnvio||'pendiente'));
+    let msg='Hola '+c.nombre+'! Te escribimos de Salsa Doña Metiche. Tu pedido esta en estatus: '+(est?est.label.replace(/[^\w\s]/gi,'').trim():'pendiente')+'.';
+    if(p.guiaRastreo)msg+=' Guia de rastreo: '+p.guiaRastreo+(p.paqueteria?' ('+p.paqueteria+')':'')+'.';
+    const tel=c.telefono.replace(/\D/g,'');
+    window.open('https://wa.me/'+tel+'?text='+encodeURIComponent(msg),'_blank');
+  }
+  window.abrirWhatsApp=abrirWhatsApp;
+
+  // ── RESET INVENTARIO ────────────────────────────────
+  function resetInventario(){document.getElementById('modal-reset').classList.add('open');}
+  window.resetInventario=resetInventario;
+  function cerrarReset(){document.getElementById('modal-reset').classList.remove('open');}
+  window.cerrarReset=cerrarReset;
+  async function confirmarReset(){
+    cerrarReset();
+    const ceros={};getProductos().forEach(p=>{ceros[p.id]=0;});
+    await set(ref(db,'inventario'),ceros);
+    toast('Inventario reiniciado a cero');
+  }
+  window.confirmarReset=confirmarReset;
+
+  // ── CONFIG DE RECETAS ───────────────────────────────
+  function renderConfig(){
+    const container=document.getElementById('config-tabla');if(!container)return;
+    const recetasKeys=Object.keys(recetas);
+    let html='';
+    recetasKeys.forEach(rid=>{
+      const r=recetas[rid];
+      html+='<div class="cfg-receta-card" id="rcfg-'+rid+'">'+
+        '<div style="display:flex;align-items:center;gap:10px;margin-bottom:14px">'+
+        '<input type="text" class="cfg-input" id="rname-'+rid+'" value="'+r.nombre+'" placeholder="Nombre de receta" style="flex:1"/>'+
+        '<label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--txt2)"><input type="checkbox" id="ract-'+rid+'" '+(r.activa?'checked':'')+' onchange="toggleRecetaActiva(\''+rid+'\')"/> Activa</label>'+
+        '<button class="btn btn-sm" style="color:var(--rojo)" onclick="eliminarReceta(\''+rid+'\')">🗑️</button>'+
+        '</div>'+
+        '<div class="cfg-tallas" id="tallas-'+rid+'">'+
+          Object.entries(r.tallas||{}).map(([tid,t])=>`
+            <div class="cfg-talla-row" id="trow-${rid}_${tid}">
+              <span style="font-size:12px;min-width:50px;font-weight:600">${t.ml} ml</span>
+              <input type="text" class="cfg-input" id="tcod-${rid}_${tid}" value="${t.codigo||''}" placeholder="Código de barras" style="flex:1"/>
+              <button class="btn btn-sm" onclick="iniciarScanner('tcod-${rid}_${tid}')">📷</button>
+              <button class="btn btn-sm" style="color:var(--rojo)" onclick="eliminarTalla('${rid}','${tid}')">✕</button>
+            </div>
+          `).join('')+
+        '</div>'+
+        '<div style="display:flex;gap:6px;margin-top:10px">'+
+        '<select class="sel" id="new-ml-'+rid+'" style="height:33px"><option value="235">235 ml</option><option value="120">120 ml</option><option value="29">29 ml</option><option value="500">500 ml</option><option value="1000">1000 ml</option></select>'+
+        '<button class="btn btn-sm btn-g" onclick="agregarTalla(\''+rid+'\')">+ Talla</button>'+
+        '<button class="btn btn-sm btn-g" onclick="guardarReceta(\''+rid+'\')">💾 Guardar</button>'+
+        '</div>'+
+      '</div>';
+    });
+    html+='<button class="btn btn-g" onclick="nuevaReceta()" style="margin-top:14px;width:100%;justify-content:center">+ Nueva receta</button>';
+    container.innerHTML=html;
+    // Config codigos (ahora integrado arriba)
+    // Boton reset
+    const btnReset=document.getElementById('btn-reset-inv');
+    if(btnReset)btnReset.style.display='';
+  }
+
+  async function guardarReceta(rid){
+    const nombre=document.getElementById('rname-'+rid).value.trim();
+    if(!nombre){toast('Escribe el nombre de la receta',true);return;}
+    const activa=document.getElementById('ract-'+rid).checked;
+    const tallas={};
+    Object.keys(recetas[rid]?.tallas||{}).forEach(tid=>{
+      const codInput=document.getElementById('tcod-'+rid+'_'+tid);
+      const t=recetas[rid].tallas[tid];
+      tallas[tid]={ml:t.ml,precio:t.precio||0,codigo:codInput?codInput.value.trim():t.codigo||''};
+    });
+    await update(ref(db,'recetas/'+rid),{nombre,activa,tallas});
+    toast('Receta "'+nombre+'" guardada ✓');
+  }
+  window.guardarReceta=guardarReceta;
+
+  async function toggleRecetaActiva(rid){
+    const activa=document.getElementById('ract-'+rid).checked;
+    await update(ref(db,'recetas/'+rid),{activa});
+  }
+  window.toggleRecetaActiva=toggleRecetaActiva;
+
+  async function nuevaReceta(){
+    const r=await push(ref(db,'recetas'),{nombre:'Nueva receta',activa:true,tallas:{}});
+    toast('Receta creada, edita su nombre y agrega tallas');
+  }
+  window.nuevaReceta=nuevaReceta;
+
+  async function eliminarReceta(rid){
+    if(!confirm('¿Eliminar receta "'+recetas[rid]?.nombre+'"? Se perderán sus datos de inventario.'))return;
+    await remove(ref(db,'recetas/'+rid));
+    toast('Receta eliminada');
+  }
+  window.eliminarReceta=eliminarReceta;
+
+  async function agregarTalla(rid){
+    const ml=parseInt(document.getElementById('new-ml-'+rid).value);
+    const tallas=recetas[rid]?.tallas||{};
+    if(Object.values(tallas).some(t=>t.ml===ml)){toast('Ya existe esta talla en la receta',true);return;}
+    const tiendaPrecios=await get(ref(db,'tienda/precios'));
+    const precios=tiendaPrecios.val()||{};
+    // Buscar precio de referencia de otro producto del mismo ml
+    const precioRef=Object.values(precios).find((_,i)=>Object.keys(precios)[i].includes('-'+(ml===235?'235':ml===120?'120':'29')))||{};
+    await push(ref(db,'recetas/'+rid+'/tallas'),{ml,precio:ml===235?150:ml===120?99:50,codigo:''});
+    toast('Talla '+ml+'ml agregada');
+  }
+  window.agregarTalla=agregarTalla;
+
+  async function eliminarTalla(rid,tid){
+    if(!confirm('¿Eliminar talla '+recetas[rid]?.tallas?.[tid]?.ml+'ml?'))return;
+    await remove(ref(db,'recetas/'+rid+'/tallas/'+tid));
+    toast('Talla eliminada');
+  }
+  window.eliminarTalla=eliminarTalla;
+
+  // ── INICIALIZAR RECETAS BASE SI NO EXISTEN ──────────
+  async function inicializarRecetasBase(){
+    const snap=await get(ref(db,'recetas'));
+    if(snap.val()&&Object.keys(snap.val()).length>0)return;
+    const recetasBase=[
+      {nombre:'Morita',activa:true,tallas:[{ml:235,precio:150,codigo:'7501001000001'},{ml:120,precio:99,codigo:'7501001000002'},{ml:29,precio:50,codigo:'7501001000003'}]},
+      {nombre:'Habanero',activa:true,tallas:[{ml:235,precio:150,codigo:'7501001000004'},{ml:120,precio:99,codigo:'7501001000005'},{ml:29,precio:50,codigo:'7501001000006'}]},
+      {nombre:'Chile de arbol',activa:true,tallas:[{ml:235,precio:150,codigo:'7501001000007'},{ml:120,precio:99,codigo:'7501001000008'},{ml:29,precio:50,codigo:'7501001000009'}]},
+    ];
+    for(const r of recetasBase){
+      const rRef=await push(ref(db,'recetas'),{nombre:r.nombre,activa:r.activa,tallas:{}});
+      for(const t of r.tallas)await push(ref(db,'recetas/'+rRef.key+'/tallas'),t);
+    }
+    toast('Recetas base creadas. Agrega la nueva receta desde Config.');
+  }
+
+  // ── INIT ────────────────────────────────────────────
+  document.addEventListener('DOMContentLoaded',async ()=>{
+    await inicializarRecetasBase();
+    iniciarSuscripciones();
+    renderCarrito();
     setTimeout(()=>document.getElementById('status-txt').textContent='En linea',2000);
   });
 </script>
 <script src="https://unpkg.com/@zxing/library@0.19.1/umd/index.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+
 <style>
 :root{--rojo:#8B1A1A;--rojo-o:#6e1414;--rojo-cl:#fdf0f0;--verde:#27500A;--verde-cl:#edf7e1;--naranja:#c96b1a;--naranja-cl:#fff4e6;--azul:#1a3a7c;--azul-cl:#dce8fd;--bg:#f7f5f2;--card:#fff;--borde:#e8e3dc;--txt:#1a1714;--txt2:#6b6158;--txt3:#9c9188;--r:12px;--rsm:8px;--shsm:0 1px 3px rgba(0,0,0,.08)}
 *{box-sizing:border-box;margin:0;padding:0}
@@ -1009,16 +875,11 @@ body{font-family:'Segoe UI',system-ui,sans-serif;background:var(--bg);color:var(
 .prod-btn.sin-stock{opacity:.4;cursor:not-allowed;pointer-events:none}
 .p-receta{font-size:10px;color:var(--txt3);margin-bottom:2px}.p-ml{font-size:13px;font-weight:600}
 .p-precio{font-size:14px;font-weight:700;color:var(--rojo);margin:3px 0}.p-stock{font-size:11px;color:var(--verde)}.p-stock.low{color:var(--rojo)}
-.promo-row{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:1rem}
-.promo-btn{background:var(--naranja-cl);border:1.5px dashed var(--naranja);border-radius:var(--rsm);padding:10px;cursor:pointer;text-align:left;transition:background .15s}
-.promo-btn:hover{background:#fde8cc}.promo-btn h4{font-size:12px;font-weight:600;color:var(--naranja)}
-.promo-p{font-size:16px;font-weight:700;color:var(--naranja);margin-top:2px}
 .carrito-box{display:flex;flex-direction:column;gap:.75rem}
 .scan-row{display:flex;gap:6px}
-.scan-row input{flex:1;height:40px;border:1px solid var(--borde);border-radius:var(--rsm);padding:0 12px;font-size:14px;background:#fff;color:var(--txt);outline:none;transition:border .15s}
-.scan-row input:focus{border-color:var(--rojo);box-shadow:0 0 0 3px rgba(139,26,26,.08)}
+.scan-row input{flex:1;height:40px;border:1px solid var(--borde);border-radius:var(--rsm);padding:0 12px;font-size:14px;background:#fff;color:var(--txt);outline:none}
 .btn{padding:8px 14px;border-radius:var(--rsm);border:1px solid var(--borde);background:#fff;color:var(--txt);cursor:pointer;font-size:13px;font-weight:500;transition:all .15s;display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
-.btn:hover{background:var(--bg)}.btn-r{background:var(--rojo);border-color:var(--rojo);color:#fff}.btn-r:hover{background:var(--rojo-o)}
+.btn-r{background:var(--rojo);border-color:var(--rojo);color:#fff}.btn-r:hover{background:var(--rojo-o)}
 .btn-g{background:var(--verde);border-color:var(--verde);color:#fff}.btn-g:hover{background:#1d3e07}.btn-sm{padding:6px 10px;font-size:12px}
 .cart-items{border:1px solid var(--borde);border-radius:var(--rsm);background:#fff;min-height:120px;max-height:250px;overflow-y:auto}
 .cart-empty{display:flex;flex-direction:column;align-items:center;justify-content:center;height:120px;color:var(--txt3);font-size:13px;gap:6px}
@@ -1028,7 +889,7 @@ body{font-family:'Segoe UI',system-ui,sans-serif;background:var(--bg);color:var(
 .promo-tag{background:var(--naranja-cl);color:var(--naranja);font-size:10px;padding:1px 6px;border-radius:10px;font-weight:700;margin-right:3px}
 .cart-item-qty{display:flex;align-items:center;gap:4px;margin-top:2px}
 .qty-btn{width:22px;height:22px;border:1px solid var(--borde);border-radius:4px;background:#fff;cursor:pointer;font-size:13px;font-weight:600;display:flex;align-items:center;justify-content:center}
-.qty-btn:hover{background:var(--bg)}.cart-item-price{font-weight:600;color:var(--rojo);min-width:46px;text-align:right;margin-top:2px}
+.cart-item-price{font-weight:600;color:var(--rojo);min-width:46px;text-align:right;margin-top:2px}
 .remove-btn{color:var(--txt3);cursor:pointer;background:none;border:none;font-size:17px;padding:2px;line-height:1}.remove-btn:hover{color:var(--rojo)}
 .mayo-box{background:var(--azul-cl);border:1px solid rgba(26,58,124,.2);border-radius:var(--rsm);padding:.75rem;margin-top:.75rem}
 .mayo-title{font-size:11px;font-weight:700;color:var(--azul);text-transform:uppercase;letter-spacing:.4px;margin-bottom:.6rem}
@@ -1050,16 +911,12 @@ body{font-family:'Segoe UI',system-ui,sans-serif;background:var(--bg);color:var(
 .pay-tab.active{border-color:var(--rojo);background:var(--rojo-cl);color:var(--rojo)}
 .input-group{margin-bottom:.9rem}
 .input-group label{display:block;font-size:12px;font-weight:600;color:var(--txt2);margin-bottom:5px}
-.input-group input,.input-group select,.w100{width:100%;height:44px;border:1px solid var(--borde);border-radius:var(--rsm);padding:0 14px;font-size:14px;background:#fff;outline:none;transition:border .15s}
-.input-group input:focus,.input-group select:focus{border-color:var(--rojo);box-shadow:0 0 0 3px rgba(139,26,26,.08)}
+.input-group input,.input-group select,.w100{width:100%;height:44px;border:1px solid var(--borde);border-radius:var(--rsm);padding:0 14px;font-size:14px;background:#fff;outline:none}
 .cambio-box{background:var(--verde-cl);border:1px solid rgba(39,80,10,.25);border-radius:var(--rsm);padding:10px 14px;margin-bottom:1.1rem;display:flex;justify-content:space-between;align-items:center}
 .cambio-box .cambio-lbl{font-size:13px;color:var(--verde)}.cambio-box .cambio-num{font-size:20px;font-weight:700;color:var(--verde)}
 .cambio-box.insuf{background:#fff4f4;border-color:rgba(139,26,26,.25)}.cambio-box.insuf .cambio-lbl,.cambio-box.insuf .cambio-num{color:var(--rojo)}
 .tarjeta-info{background:var(--bg);border-radius:var(--rsm);padding:.9rem;text-align:center;color:var(--txt2);font-size:13px;margin-bottom:1.1rem;border:1px solid var(--borde)}
-.tarjeta-info strong{display:block;font-size:15px;color:var(--txt);margin-bottom:4px}
 .modal-btns{display:flex;gap:8px}.modal-btns .btn{flex:1;justify-content:center}
-.promo-selects-wrap{background:var(--naranja-cl);border:1px solid rgba(201,107,26,.25);border-radius:var(--rsm);padding:1rem;margin-bottom:1rem}
-.promo-selects-wrap .input-group:last-child{margin-bottom:0}.promo-selects-wrap .input-group label{color:var(--naranja)}
 .confirm-box{background:var(--bg);border:1px solid var(--borde);border-radius:var(--rsm);padding:1rem;text-align:center;margin-bottom:1.1rem}
 .confirm-box .confirm-icon{font-size:36px;margin-bottom:8px}.confirm-box p{font-size:14px;color:var(--txt2);line-height:1.5}
 .ticket-overlay{position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:300;display:flex;align-items:center;justify-content:center;opacity:0;pointer-events:none;transition:opacity .2s}
@@ -1075,32 +932,34 @@ body{font-family:'Segoe UI',system-ui,sans-serif;background:var(--bg);color:var(
 .scanner-overlay{position:fixed;inset:0;background:rgba(0,0,0,.88);z-index:400;display:none;flex-direction:column;align-items:center;justify-content:center;gap:1rem}
 .scanner-frame{position:relative;width:min(300px,88vw);height:min(300px,88vw);border:3px solid #fff;border-radius:12px;overflow:hidden;background:#000}
 .scanner-frame video{width:100%;height:100%;object-fit:cover}
-.scanner-line{position:absolute;top:50%;left:0;right:0;height:2px;background:rgba(139,26,26,.9);box-shadow:0 0 8px rgba(139,26,26,.7);animation:scan 2s linear infinite}
+.scanner-line{position:absolute;top:50%;left:0;right:0;height:2px;background:rgba(139,26,26,.9);animation:scan 2s linear infinite}
 @keyframes scan{0%{top:15%}50%{top:85%}100%{top:15%}}.scanner-hint{color:#fff;font-size:13px;opacity:.8}
 .inv-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(195px,1fr));gap:10px}
 .inv-card{background:var(--card);border:1px solid var(--borde);border-radius:var(--r);overflow:hidden;box-shadow:var(--shsm)}
 .inv-card-head{padding:9px 13px;display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--borde)}
 .inv-card-head h3{font-size:13px;font-weight:600}.badge{font-size:11px;padding:2px 9px;border-radius:20px;font-weight:500}
-.badge-morita{background:#fce4d6;color:#7a2a10}.badge-habanero{background:#fdecc8;color:#6b3c06}.badge-arbol{background:#d9f0bb;color:#234a08}
+.badge-gen{background:#fce4d6;color:#7a2a10}
 .inv-rows{padding:3px 0}.inv-row{display:flex;justify-content:space-between;align-items:center;padding:6px 13px;font-size:13px}
-.inv-row:hover{background:var(--bg)}.stock-ok{color:var(--verde);font-weight:600}.stock-low{color:var(--rojo);font-weight:600}
+.stock-ok{color:var(--verde);font-weight:600}.stock-low{color:var(--rojo);font-weight:600}
 .hist-filters{display:flex;gap:8px;margin-bottom:1rem;flex-wrap:wrap}
 .sel{height:36px;border:1px solid var(--borde);border-radius:var(--rsm);padding:0 10px;font-size:13px;background:#fff;color:var(--txt);outline:none}
 .hist-table{width:100%;border-collapse:collapse;font-size:13px}
 .hist-table th{text-align:left;padding:8px 12px;font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.5px;color:var(--txt2);border-bottom:2px solid var(--borde);background:var(--bg)}
 .hist-table td{padding:9px 12px;border-bottom:1px solid var(--borde);vertical-align:top}.hist-table tr:hover td{background:var(--bg)}
 .tipo-badge{padding:2px 9px;border-radius:20px;font-size:11px;font-weight:600}
-.tipo-entrada{background:#d9f0bb;color:#234a08}.tipo-venta-ef{background:#fce4d6;color:#7a2a10}.tipo-venta-tj{background:var(--azul-cl);color:var(--azul)}
+.tipo-entrada{background:#d9f0bb;color:#234a08}.tipo-venta-ef{background:#fce4d6;color:#7a2a10}.tipo-venta-tj{background:var(--azul-cl);color:var(--azul)}.tipo-merma{background:#fdecc8;color:#6b3c06}
 .charts-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:1.2rem;margin-top:1.2rem}
 .chart-card{background:#fff;border:1px solid var(--borde);border-radius:var(--r);padding:1.1rem;box-shadow:var(--shsm)}
 .chart-card h3{font-size:11px;font-weight:600;color:var(--txt2);margin-bottom:.9rem;text-transform:uppercase;letter-spacing:.5px}
 .chart-wrap{position:relative;height:210px}
-.cfg-receta-label{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.6px;color:var(--txt2);padding:.5rem 0 .4rem;border-bottom:1px solid var(--borde);margin-bottom:.6rem;margin-top:.9rem}
-.cfg-receta-label:first-child{margin-top:0}.cfg-row{display:flex;align-items:center;gap:10px;padding:.5rem 0;border-bottom:1px solid var(--borde)}
-.cfg-row:last-child{border-bottom:none}.cfg-nombre{min-width:150px;font-size:13px;font-weight:500}
-.cfg-id{font-size:10px;color:var(--txt3);display:block;margin-top:2px}.cfg-input-row{display:flex;gap:6px;flex:1}
-.cfg-input{flex:1;height:36px;border:1px solid var(--borde);border-radius:var(--rsm);padding:0 10px;font-size:13px;background:#fff;outline:none;font-family:monospace;transition:border .15s}
+/* CONFIG RECETAS */
+.cfg-receta-card{background:var(--card);border:1px solid var(--borde);border-radius:var(--r);padding:1.1rem;margin-bottom:1rem;box-shadow:var(--shsm)}
+.cfg-talla-row{display:flex;align-items:center;gap:8px;padding:.5rem 0;border-bottom:1px solid var(--borde)}
+.cfg-talla-row:last-child{border-bottom:none}
+.cfg-input{height:36px;border:1px solid var(--borde);border-radius:var(--rsm);padding:0 10px;font-size:13px;background:#fff;outline:none;transition:border .15s}
 .cfg-input:focus{border-color:var(--rojo);box-shadow:0 0 0 3px rgba(139,26,26,.08)}
+/* MERMAS */
+.cfg-receta-label{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.6px;color:var(--txt2);padding:.5rem 0 .4rem;border-bottom:1px solid var(--borde);margin-bottom:.6rem;margin-top:.9rem}
 .entrada-result{background:var(--verde-cl);border:1px solid rgba(39,80,10,.25);border-radius:var(--rsm);padding:1rem;margin-top:10px;display:none}
 .entrada-result.visible{display:block}.entrada-result h3{font-size:13px;font-weight:600;color:var(--verde);margin-bottom:6px}
 .entrada-row{display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap}.entrada-row label{font-size:12px;color:var(--txt2)}
@@ -1109,51 +968,38 @@ body{font-family:'Segoe UI',system-ui,sans-serif;background:var(--bg);color:var(
 .toast.show{transform:translateY(0);opacity:1}
 .toast-inner{background:#fff;border-radius:var(--rsm);padding:11px 16px;box-shadow:0 4px 20px rgba(0,0,0,.15);border-left:4px solid var(--verde);font-size:13px;max-width:300px}
 .toast-inner.error{border-left-color:var(--rojo)}
-.tipo-merma{background:#fdecc8;color:#6b3c06}
 #toast-exito{position:fixed;top:70px;left:50%;transform:translateX(-50%) translateY(-80px);opacity:0;z-index:600;transition:all .3s;pointer-events:none;min-width:260px;max-width:90vw}
 #toast-exito.show{transform:translateX(-50%) translateY(0);opacity:1}
 .te-inner{background:#27500A;color:#fff;border-radius:var(--r);padding:14px 20px;box-shadow:0 6px 24px rgba(0,0,0,.2);text-align:center}
-.te-titulo{font-size:16px;font-weight:700;margin-bottom:3px}
-.te-sub{font-size:12px;opacity:.85}
+.te-titulo{font-size:16px;font-weight:700;margin-bottom:3px}.te-sub{font-size:12px;opacity:.85}
 </style>
 </head>
 <body>
+
 <div class="header">
   <div class="header-logo">🌶️</div>
   <div><div class="header-title">Salsa Doña Metiche</div><div class="header-sub">Inventario y Punto de Venta</div></div>
   <div class="fb-status"><div class="online-dot"></div><span id="status-txt">Conectando...</span></div>
 </div>
+
 <nav class="nav">
   <button class="nav-tab active" onclick="showTab('pos',this)">🛒 Venta</button>
   <button class="nav-tab" onclick="showTab('entrada',this)">📦 Entrada</button>
   <button class="nav-tab" onclick="showTab('inventario',this)">📋 Inventario</button>
   <button class="nav-tab" onclick="showTab('graficas',this)">📊 Graficas</button>
   <button class="nav-tab" onclick="showTab('historial',this)">🕒 Historial</button>
-  <button class="nav-tab" onclick="showTab('config',this)">⚙️ Config</button>
   <button class="nav-tab" onclick="showTab('mermas',this)">🗑️ Mermas</button>
-  <button class="nav-tab" onclick="showTab('envios',this)">🚚 Envíos</button>
+  <button class="nav-tab" onclick="showTab('envios',this)">🚚 Envios</button>
+  <button class="nav-tab" onclick="showTab('config',this)">⚙️ Config</button>
 </nav>
+
+<!-- POS -->
 <div id="tab-pos" class="panel active">
   <div class="pos-layout">
     <div>
-      <div class="card" style="margin-bottom:1rem">
-        <div class="card-title">Promociones</div>
-        <div class="promo-row">
-          <button class="promo-btn" onclick="addPromo('3x235')"><h4>🏷️ 3 salsas 235 ml</h4><small>Elige receta por frasco · ahorra $50</small><div class="promo-p">$250</div></button>
-          <button class="promo-btn" onclick="addPromo('3x120')"><h4>🏷️ 3 salsas 120 ml</h4><small>Elige receta por frasco · ahorra $30</small><div class="promo-p">$150</div></button>
-        </div>
-      </div>
       <div class="card">
         <div class="card-title">Catalogo de productos</div>
-        <div class="picker-filters">
-          <button class="filter-btn active" onclick="setFilter('',this)">Todos</button>
-          <button class="filter-btn" onclick="setFilter('Morita',this)">Morita</button>
-          <button class="filter-btn" onclick="setFilter('Habanero',this)">Habanero</button>
-          <button class="filter-btn" onclick="setFilter('Chile de arbol',this)">Chile de arbol</button>
-          <button class="filter-btn" onclick="setFilter(235,this)">235 ml</button>
-          <button class="filter-btn" onclick="setFilter(120,this)">120 ml</button>
-          <button class="filter-btn" onclick="setFilter(29,this)">29 ml</button>
-        </div>
+        <div class="picker-filters" id="picker-filters"></div>
         <div class="products-grid" id="products-grid"></div>
       </div>
     </div>
@@ -1163,22 +1009,19 @@ body{font-family:'Segoe UI',system-ui,sans-serif;background:var(--bg);color:var(
         <div class="scan-row">
           <input type="text" id="pos-scan" placeholder="Codigo de barras..." autocomplete="off" onkeydown="if(event.key==='Enter')scanAdd()"/>
           <button class="btn btn-r btn-sm" onclick="scanAdd()">Agregar</button>
-          <button class="btn btn-sm" onclick="iniciarScanner('pos-scan')" title="Camara">📷</button>
+          <button class="btn btn-sm" onclick="iniciarScanner('pos-scan')">📷</button>
         </div>
-        <div style="font-size:11px;color:var(--txt3);margin:4px 0 8px">Lector fisico o camara · Al agregar 3 del mismo tamaño se aplica promo automaticamente</div>
+        <div style="font-size:11px;color:var(--txt3);margin:4px 0 8px">Promo se aplica automaticamente al agregar 3 del mismo tamaño</div>
         <div class="cart-items" id="cart-items">
-          <div class="cart-empty"><span style="font-size:24px">🛒</span><span>Carrito vacio</span></div>
+          <div class="cart-empty"><span>🛒</span><span>Carrito vacio</span></div>
         </div>
         <div class="mayo-box">
           <div class="mayo-title">🏪 Descuento mayoreo <span style="font-weight:400;font-size:10px;opacity:.7">(opcional)</span></div>
           <div class="mayo-row">
-            <select id="mayo-tipo" onchange="onMayoTipoChange()">
-              <option value="pct">% Porcentaje</option>
-              <option value="precio">$ Precio negociado</option>
-            </select>
+            <select id="mayo-tipo" onchange="onMayoTipoChange()"><option value="pct">% Porcentaje</option><option value="precio">$ Precio negociado</option></select>
             <input type="number" id="mayo-valor" placeholder="Ej. 15" min="0" oninput="actualizarDescMayoreo()"/>
             <span class="mayo-unit" id="mayo-label">%</span>
-            <button class="btn btn-sm" onclick="limpiarMayoreo()" title="Quitar">✕</button>
+            <button class="btn btn-sm" onclick="limpiarMayoreo()">✕</button>
           </div>
         </div>
         <div class="totales">
@@ -1195,6 +1038,8 @@ body{font-family:'Segoe UI',system-ui,sans-serif;background:var(--bg);color:var(
     </div>
   </div>
 </div>
+
+<!-- ENTRADA -->
 <div id="tab-entrada" class="panel">
   <div style="max-width:680px;display:grid;gap:1rem">
     <div class="card">
@@ -1206,20 +1051,13 @@ body{font-family:'Segoe UI',system-ui,sans-serif;background:var(--bg);color:var(
       </div>
       <div id="entrada-result" class="entrada-result">
         <h3 id="ent-nombre"></h3><p id="ent-codigo" style="font-size:11px;color:var(--txt2)"></p>
-        <div class="entrada-row">
-          <label>Cantidad:</label>
-          <input type="number" class="num-input" id="ent-qty" value="1" min="1"/>
-          <button class="btn btn-g" onclick="confirmarEntrada()">✓ Registrar entrada</button>
-        </div>
+        <div class="entrada-row"><label>Cantidad:</label><input type="number" class="num-input" id="ent-qty" value="1" min="1"/><button class="btn btn-g" onclick="confirmarEntrada()">✓ Registrar entrada</button></div>
       </div>
     </div>
     <div class="card">
       <div class="card-title">Seleccion manual</div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-        <select class="sel" id="sel-receta" onchange="filtrarSel()">
-          <option value="">Todas las recetas</option>
-          <option>Morita</option><option>Habanero</option><option>Chile de arbol</option>
-        </select>
+        <select class="sel" id="sel-receta" onchange="filtrarSel()"><option value="">Todas las recetas</option></select>
         <select class="sel" id="sel-prod" style="flex:1;min-width:160px"><option value="">Seleccionar...</option></select>
         <input type="number" class="num-input" id="sel-qty" value="1" min="1"/>
         <button class="btn btn-g" onclick="entradaManual()">+ Ingresar</button>
@@ -1227,10 +1065,14 @@ body{font-family:'Segoe UI',system-ui,sans-serif;background:var(--bg);color:var(
     </div>
   </div>
 </div>
+
+<!-- INVENTARIO -->
 <div id="tab-inventario" class="panel">
   <div class="stats-row" id="stats-row"></div>
   <div class="inv-grid" id="inv-grid"></div>
 </div>
+
+<!-- GRAFICAS -->
 <div id="tab-graficas" class="panel">
   <div class="stats-row" id="graf-stats"></div>
   <div class="charts-grid">
@@ -1240,163 +1082,109 @@ body{font-family:'Segoe UI',system-ui,sans-serif;background:var(--bg);color:var(
     <div class="chart-card"><h3>Metodo de pago</h3><div class="chart-wrap"><canvas id="chart-pago"></canvas></div></div>
   </div>
 </div>
+
+<!-- HISTORIAL -->
 <div id="tab-historial" class="panel">
   <div class="hist-filters">
     <select class="sel" id="hist-tipo" onchange="renderHistorial()">
-      <option value="">Todos</option><option value="entrada">Entradas</option><option value="venta">Ventas</option>
+      <option value="">Todos</option><option value="entrada">Entradas</option><option value="venta">Ventas</option><option value="merma">Mermas</option>
     </select>
     <button class="btn" onclick="exportarCSV()">⬇️ Exportar CSV</button>
   </div>
   <div class="card" style="overflow:auto">
-    <table class="hist-table">
-      <thead><tr><th>Tipo</th><th>Detalle</th><th>Total</th><th>Pago</th><th>Fecha</th></tr></thead>
-      <tbody id="hist-body"></tbody>
-    </table>
+    <table class="hist-table"><thead><tr><th>Tipo</th><th>Detalle</th><th>Total</th><th>Pago</th><th>Fecha</th></tr></thead><tbody id="hist-body"></tbody></table>
   </div>
 </div>
-<div id="tab-config" class="panel">
-  <div style="max-width:620px">
+
+<!-- MERMAS -->
+<div id="tab-mermas" class="panel">
+  <div style="max-width:700px;display:grid;gap:1rem">
     <div class="card">
-      <div class="card-title">⚙️ Codigos de barras</div>
-      <p style="font-size:13px;color:var(--txt2);margin-bottom:1rem;line-height:1.5">Edita o escanea con 📷 el codigo real de cada producto. Los cambios aplican en todos los dispositivos al guardar.</p>
-      <div id="config-tabla"></div>
-      <div style="margin-top:1.25rem;display:flex;justify-content:flex-end">
-        <div style="display:flex;gap:8px"><button class="btn btn-r" onclick="guardarConfig()" style="padding:10px 24px;font-size:14px">💾 Guardar configuracion</button><button class="btn" onclick="resetInventario()" style="padding:10px 18px;font-size:14px;color:var(--rojo);border-color:var(--rojo)">🔄 Resetear inventario a cero</button></div>
+      <div class="card-title">🗑️ Registrar merma</div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px">
+        <div><label style="font-size:12px;font-weight:600;color:var(--txt2);display:block;margin-bottom:5px">Receta</label><select class="sel" id="merma-receta" onchange="filtrarMerma()" style="width:100%"><option value="">Todas</option></select></div>
+        <div><label style="font-size:12px;font-weight:600;color:var(--txt2);display:block;margin-bottom:5px">Producto</label><select class="sel" id="merma-prod" style="width:100%"><option value="">Seleccionar...</option></select></div>
+        <div><label style="font-size:12px;font-weight:600;color:var(--txt2);display:block;margin-bottom:5px">Cantidad</label><input type="number" class="num-input" id="merma-qty" value="1" min="1" style="width:100%"/></div>
+        <div><label style="font-size:12px;font-weight:600;color:var(--txt2);display:block;margin-bottom:5px">Motivo</label>
+          <select class="sel" id="merma-motivo" style="width:100%"><option value="caducado">🗓️ Caducado</option><option value="robo">🚨 Robo</option><option value="regalo">🎁 Regalo/Muestra</option><option value="dano">💥 Dano</option><option value="otro">📝 Otro</option></select></div>
       </div>
+      <div style="margin-bottom:12px"><label style="font-size:12px;font-weight:600;color:var(--txt2);display:block;margin-bottom:5px">Nota (opcional)</label><input type="text" id="merma-nota" placeholder="Ej. lote vencido enero..." style="width:100%;height:36px;border:1px solid var(--borde);border-radius:var(--rsm);padding:0 12px;font-size:13px;background:#fff;outline:none"/></div>
+      <button class="btn btn-r" onclick="registrarMerma()" style="width:100%;justify-content:center;padding:10px">✓ Registrar merma</button>
+    </div>
+    <div class="card"><div class="card-title">Historial de mermas</div><div style="overflow:auto"><table class="hist-table"><thead><tr><th>Motivo</th><th>Producto</th><th>Cantidad</th><th>Nota</th><th>Fecha</th></tr></thead><tbody id="merma-hist-body"><tr><td colspan="5" style="text-align:center;padding:1.5rem;color:#aaa">Sin registros</td></tr></tbody></table></div></div>
+  </div>
+</div>
+
+<!-- ENVIOS -->
+<div id="tab-envios" class="panel">
+  <div class="stats-row" id="envios-stats"></div>
+  <div class="hist-filters"><select class="sel" id="envio-filtro" onchange="renderEnvios()"><option value="activos">Pendientes y en proceso</option><option value="todos">Historial completo</option></select></div>
+  <div id="envios-lista" style="display:grid;gap:12px"></div>
+</div>
+
+<!-- CONFIG -->
+<div id="tab-config" class="panel">
+  <div style="max-width:700px">
+    <div class="card">
+      <div class="card-title">⚙️ Gestion de recetas</div>
+      <p style="font-size:13px;color:var(--txt2);margin-bottom:1rem;line-height:1.5">Agrega, edita o desactiva recetas. Cada receta puede tener sus propias tallas y codigos de barras. Los cambios se reflejan en la tienda y en el inventario automaticamente.</p>
+      <div id="config-tabla"></div>
+    </div>
+    <div class="card" style="margin-top:1rem">
+      <div class="card-title">Inventario</div>
+      <button class="btn" onclick="resetInventario()" style="color:var(--rojo);border-color:var(--rojo)" id="btn-reset-inv">🔄 Resetear inventario a cero</button>
     </div>
   </div>
 </div>
+
+<!-- MODAL PAGO -->
 <div class="modal-overlay" id="modal-pago">
   <div class="modal">
     <h2>💳 Cobro</h2>
     <div class="modal-total"><div class="modal-total-lbl">Total a cobrar</div><div class="modal-total-num" id="m-total">$0</div></div>
-    <div class="pay-tabs">
-      <button class="pay-tab active" id="tab-ef" onclick="setPayTab('efectivo')">💵 Efectivo</button>
-      <button class="pay-tab" id="tab-tj" onclick="setPayTab('tarjeta')">💳 Tarjeta</button>
-    </div>
+    <div class="pay-tabs"><button class="pay-tab active" id="tab-ef" onclick="setPayTab('efectivo')">💵 Efectivo</button><button class="pay-tab" id="tab-tj" onclick="setPayTab('tarjeta')">💳 Tarjeta</button></div>
     <div id="pago-efectivo">
       <div class="input-group"><label>Con cuanto paga el cliente</label><input type="number" id="m-pago" placeholder="Ej. 200" oninput="calcCambio()"/></div>
       <div class="cambio-box" id="cambio-box"><span class="cambio-lbl">Cambio</span><span class="cambio-num" id="cambio-num">$0</span></div>
     </div>
-    <div id="pago-tarjeta" style="display:none">
-      <div class="tarjeta-info"><strong>💳 Cobro en terminal</strong>Cobra <strong id="tarjeta-total-txt" style="color:var(--rojo)">$0</strong> en tu terminal y confirma cuando sea aprobado.</div>
-    </div>
+    <div id="pago-tarjeta" style="display:none"><div class="tarjeta-info"><strong>💳 Cobro en terminal</strong>Cobra <strong id="tarjeta-total-txt" style="color:var(--rojo)">$0</strong> en tu terminal y confirma cuando sea aprobado.</div></div>
     <div class="modal-btns"><button class="btn" onclick="cerrarPago()">Cancelar</button><button class="btn btn-g" onclick="confirmarPago()">✓ Confirmar cobro</button></div>
   </div>
 </div>
-<div class="modal-overlay" id="modal-promo">
+
+<!-- MODAL RESET -->
+<div class="modal-overlay" id="modal-reset">
   <div class="modal">
-    <h2>🏷️ <span id="promo-titulo">Seleccionar recetas</span></h2>
-    <p style="font-size:13px;color:var(--txt2);margin-bottom:1rem;line-height:1.5">Elige la receta de cada frasco. El precio no cambia sin importar la combinacion.</p>
-    <div class="promo-selects-wrap" id="promo-selects"></div>
-    <div class="modal-btns"><button class="btn" onclick="cerrarModalPromo()">Cancelar</button><button class="btn btn-r" onclick="confirmarPromo()">✓ Agregar al carrito</button></div>
+    <h2>⚠️ Resetear inventario</h2>
+    <div class="confirm-box"><div class="confirm-icon">🔄</div><p>Esto pondra <strong>todas las existencias en cero</strong>. Usa esto si el inventario muestra numeros incorrectos.</p></div>
+    <div class="modal-btns"><button class="btn" onclick="cerrarReset()">Cancelar</button><button class="btn btn-r" onclick="confirmarReset()">✓ Si, resetear a cero</button></div>
   </div>
 </div>
-<div class="modal-overlay" id="modal-confirm">
-  <div class="modal">
-    <h2>⚠️ Confirmar cambios</h2>
-    <div class="confirm-box"><div class="confirm-icon">💾</div><p>Confirmas guardar los nuevos <strong>codigos de barras</strong>? Se actualizaran en todos los dispositivos de forma inmediata.</p></div>
-    <div class="modal-btns"><button class="btn" onclick="cerrarConfirm()">Cancelar</button><button class="btn btn-g" onclick="confirmarGuardarConfig()">✓ Si, guardar</button></div>
+
+<!-- MODAL ENVIO -->
+<div class="modal-overlay" id="modal-envio">
+  <div class="modal" style="max-width:520px">
+    <h2>🚚 Detalle del envio</h2>
+    <div id="envio-detalle-body"></div>
+    <div class="modal-btns"><button class="btn" onclick="cerrarModalEnvio()">Cerrar</button></div>
   </div>
 </div>
+
+<!-- TICKET -->
 <div class="ticket-overlay" id="ticket-overlay">
   <div class="ticket">
     <div class="ticket-inner" id="ticket-inner"></div>
     <div class="ticket-actions"><button class="btn btn-r" onclick="imprimirTicket()">🖨️ Imprimir</button><button class="btn" onclick="cerrarTicket()">Cerrar</button></div>
   </div>
 </div>
-<div id="tab-mermas" class="panel">
-  <div style="max-width:700px;display:grid;gap:1rem">
-    <div class="card">
-      <div class="card-title">🗑️ Registrar merma</div>
-      <p style="font-size:13px;color:var(--txt2);margin-bottom:1rem;line-height:1.5">
-        Registra productos que salen del inventario sin generar venta: caducados, robados, muestras o dañados. Se descuentan del stock con precio $0.
-      </p>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px">
-        <div>
-          <label style="font-size:12px;font-weight:600;color:var(--txt2);display:block;margin-bottom:5px">Receta</label>
-          <select class="sel" id="merma-receta" onchange="filtrarMerma()" style="width:100%">
-            <option value="">Todas</option>
-            <option>Morita</option><option>Habanero</option><option>Chile de arbol</option>
-          </select>
-        </div>
-        <div>
-          <label style="font-size:12px;font-weight:600;color:var(--txt2);display:block;margin-bottom:5px">Producto</label>
-          <select class="sel" id="merma-prod" style="width:100%"><option value="">Seleccionar...</option></select>
-        </div>
-        <div>
-          <label style="font-size:12px;font-weight:600;color:var(--txt2);display:block;margin-bottom:5px">Cantidad</label>
-          <input type="number" class="num-input" id="merma-qty" value="1" min="1" style="width:100%"/>
-        </div>
-        <div>
-          <label style="font-size:12px;font-weight:600;color:var(--txt2);display:block;margin-bottom:5px">Motivo</label>
-          <select class="sel" id="merma-motivo" style="width:100%">
-            <option value="caducado">🗓️ Caducado</option>
-            <option value="robo">🚨 Robo / Extravío</option>
-            <option value="regalo">🎁 Regalo / Muestra</option>
-            <option value="dano">💥 Producto dañado</option>
-            <option value="otro">📝 Otro</option>
-          </select>
-        </div>
-      </div>
-      <div style="margin-bottom:12px">
-        <label style="font-size:12px;font-weight:600;color:var(--txt2);display:block;margin-bottom:5px">Nota (opcional)</label>
-        <input type="text" id="merma-nota" placeholder="Ej. lote vencido enero, encontrado caído..." style="width:100%;height:36px;border:1px solid var(--borde);border-radius:var(--rsm);padding:0 12px;font-size:13px;background:#fff;outline:none"/>
-      </div>
-      <button class="btn btn-r" onclick="registrarMerma()" style="width:100%;justify-content:center;padding:10px">
-        ✓ Registrar merma
-      </button>
-    </div>
-    <div class="card">
-      <div class="card-title">Historial de mermas</div>
-      <div style="overflow:auto">
-        <table class="hist-table">
-          <thead><tr><th>Motivo</th><th>Producto</th><th>Cantidad</th><th>Nota</th><th>Fecha</th></tr></thead>
-          <tbody id="merma-hist-body"><tr><td colspan="5" style="text-align:center;padding:1.5rem;color:#aaa">Sin registros</td></tr></tbody>
-        </table>
-      </div>
-    </div>
-  </div>
-</div>
-<div id="tab-envios" class="panel">
-  <div class="stats-row" id="envios-stats"></div>
 
-  <div class="hist-filters">
-    <select class="sel" id="envio-filtro" onchange="renderEnvios()">
-      <option value="activos">Pendientes y en proceso</option>
-      <option value="todos">Historial completo</option>
-    </select>
-  </div>
-
-  <div id="envios-lista" style="display:grid;gap:12px"></div>
-</div>
-
-<div class="modal-overlay" id="modal-envio">
-  <div class="modal" style="max-width:520px">
-    <h2>🚚 Detalle del envío</h2>
-    <div id="envio-detalle-body"></div>
-    <div class="modal-btns">
-      <button class="btn" onclick="cerrarModalEnvio()">Cerrar</button>
-    </div>
-  </div>
-</div>
-
-<div class="scanner-overlay" id="scanner-overlay">
+<!-- SCANNER -->
 <div class="scanner-overlay" id="scanner-overlay">
   <div class="scanner-frame"><video id="scanner-video" autoplay muted playsinline></video><div class="scanner-line"></div></div>
   <div class="scanner-hint">Apunta la camara al codigo de barras</div>
   <button class="btn" onclick="detenerScanner()" style="background:rgba(255,255,255,.15);color:#fff;border-color:rgba(255,255,255,.3)">✕ Cancelar</button>
 </div>
-<div class="modal-overlay" id="modal-reset">
-  <div class="modal">
-    <h2>⚠️ Resetear inventario</h2>
-    <div class="confirm-box">
-      <div class="confirm-icon">🔄</div>
-      <p>Esto pondra <strong>todas las existencias en cero</strong> en todos los dispositivos.<br><br>Usa esto si el inventario muestra numeros incorrectos. Despues ingresa las cantidades reales desde la pestaña Entrada.</p>
-    </div>
-    <div class="modal-btns"><button class="btn" onclick="cerrarReset()">Cancelar</button><button class="btn btn-r" onclick="confirmarReset()">✓ Si, resetear a cero</button></div>
-  </div>
-</div>
+
 <div id="toast-exito"><div class="te-inner"><div class="te-titulo" id="te-titulo"></div><div class="te-sub" id="te-sub"></div></div></div>
 <div class="toast" id="toast"><div class="toast-inner" id="toast-inner"></div></div>
 </body>
