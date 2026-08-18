@@ -743,7 +743,7 @@
         '<div class="cfg-tallas" id="tallas-'+rid+'">'+
           Object.entries(r.tallas||{}).map(([tid,t])=>`
             <div class="cfg-talla-row" id="trow-${rid}_${tid}">
-              <span style="font-size:12px;min-width:50px;font-weight:600">${t.ml} ml</span>
+              <span style="font-size:12px;min-width:70px;font-weight:600">${t.ml} ${t.unidad||'ml'}</span>
               <input type="text" class="cfg-input" id="tcod-${rid}_${tid}" value="${t.codigo||''}" placeholder="Código de barras" style="flex:1"/>
               <button class="btn btn-sm" onclick="iniciarScanner('tcod-${rid}_${tid}')">📷</button>
               <button class="btn btn-sm" style="color:var(--rojo)" onclick="eliminarTalla('${rid}','${tid}')">✕</button>
@@ -751,7 +751,8 @@
           `).join('')+
         '</div>'+
         '<div style="display:flex;gap:6px;margin-top:10px">'+
-        '<select class="sel" id="new-ml-'+rid+'" style="height:33px"><option value="235">235 ml</option><option value="120">120 ml</option><option value="29">29 ml</option><option value="500">500 ml</option><option value="1000">1000 ml</option></select>'+
+        '<input type="number" id="new-cant-'+rid+'" placeholder="Cantidad" min="1" style="width:90px;height:33px;border:1px solid var(--borde);border-radius:var(--rsm);padding:0 8px;font-size:13px"/>'+
+        '<select class="sel" id="new-unidad-'+rid+'" style="height:33px"><option value="ml">ml</option><option value="g">g</option><option value="kg">kg</option><option value="oz">oz</option><option value="L">L</option><option value="pz">pz</option></select>'+
         '<button class="btn btn-sm btn-g" onclick="agregarTalla(\''+rid+'\')">+ Talla</button>'+
         '<button class="btn btn-sm btn-g" onclick="guardarReceta(\''+rid+'\')">💾 Guardar</button>'+
         '</div>'+
@@ -800,15 +801,14 @@
   window.eliminarReceta=eliminarReceta;
 
   async function agregarTalla(rid){
-    const ml=parseInt(document.getElementById('new-ml-'+rid).value);
+    const cantidad=parseFloat(document.getElementById('new-cant-'+rid).value);
+    const unidad=document.getElementById('new-unidad-'+rid).value;
+    if(!cantidad||cantidad<=0){toast('Ingresa una cantidad válida',true);return;}
     const tallas=recetas[rid]?.tallas||{};
-    if(Object.values(tallas).some(t=>t.ml===ml)){toast('Ya existe esta talla en la receta',true);return;}
-    const tiendaPrecios=await get(ref(db,'tienda/precios'));
-    const precios=tiendaPrecios.val()||{};
-    // Buscar precio de referencia de otro producto del mismo ml
-    const precioRef=Object.values(precios).find((_,i)=>Object.keys(precios)[i].includes('-'+(ml===235?'235':ml===120?'120':'29')))||{};
-    await push(ref(db,'recetas/'+rid+'/tallas'),{ml,precio:ml===235?150:ml===120?99:50,codigo:''});
-    toast('Talla '+ml+'ml agregada');
+    if(Object.values(tallas).some(t=>t.ml===cantidad&&t.unidad===unidad)){toast('Ya existe esta talla en la receta',true);return;}
+    await push(ref(db,'recetas/'+rid+'/tallas'),{ml:cantidad,unidad:unidad||'ml',precio:0,codigo:''});
+    toast('Talla '+cantidad+' '+unidad+' agregada');
+    document.getElementById('new-cant-'+rid).value='';
   }
   window.agregarTalla=agregarTalla;
 
