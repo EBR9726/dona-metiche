@@ -1022,6 +1022,17 @@
       const el = document.getElementById('status-txt');
       if(el) el.textContent='En linea';
     },2000);
+    // Vincular eventos que Safari no respeta como oninput inline
+    const mpago = document.getElementById('m-pago-input');
+    if(mpago) {
+      mpago.addEventListener('input', ()=>{ if(window.calcCambio) window.calcCambio(); });
+      mpago.id = 'm-pago';
+    }
+    const mayoValor = document.getElementById('mayo-valor-input');
+    if(mayoValor) {
+      mayoValor.addEventListener('input', ()=>{ if(window.actualizarDescMayoreo) window.actualizarDescMayoreo(); });
+      mayoValor.id = 'mayo-valor';
+    }
   });
 </script>
 <script src="https://unpkg.com/@zxing/library@0.19.1/umd/index.min.js"></script>
@@ -1031,12 +1042,12 @@
 :root{--rojo:#8B1A1A;--rojo-o:#6e1414;--rojo-cl:#fdf0f0;--verde:#27500A;--verde-cl:#edf7e1;--naranja:#c96b1a;--naranja-cl:#fff4e6;--azul:#1a3a7c;--azul-cl:#dce8fd;--bg:#f7f5f2;--card:#fff;--borde:#e8e3dc;--txt:#1a1714;--txt2:#6b6158;--txt3:#9c9188;--r:12px;--rsm:8px;--shsm:0 1px 3px rgba(0,0,0,.08)}
 *{box-sizing:border-box;margin:0;padding:0}
 body{font-family:'Segoe UI',system-ui,sans-serif;background:var(--bg);color:var(--txt);min-height:100vh}
-.header{background:var(--rojo);color:#fff;padding:0 1.25rem;height:56px;display:flex;align-items:center;gap:12px;position:sticky;top:0;z-index:100;box-shadow:0 2px 12px rgba(139,26,26,.3)}
+.header{background:var(--rojo);color:#fff;padding:0 1.25rem;height:56px;display:flex;align-items:center;gap:12px;position:-webkit-sticky;position:sticky;top:0;z-index:100;box-shadow:0 2px 12px rgba(139,26,26,.3)}
 .header-logo{font-size:22px}.header-title{font-size:16px;font-weight:600}.header-sub{font-size:11px;opacity:.72;margin-top:1px}
 .fb-status{margin-left:auto;display:flex;align-items:center;gap:5px;font-size:11px;color:rgba(255,255,255,.75)}
 .online-dot{width:7px;height:7px;border-radius:50%;background:#4ade80;box-shadow:0 0 6px #4ade80;animation:pulse 2s infinite}
 @keyframes pulse{0%,100%{opacity:1}50%{opacity:.45}}
-.nav{background:#fff;border-bottom:1px solid var(--borde);display:flex;padding:0 .5rem;overflow-x:auto;position:sticky;top:56px;z-index:99}
+.nav{background:#fff;border-bottom:1px solid var(--borde);display:flex;padding:0 .5rem;overflow-x:auto;position:-webkit-sticky;position:sticky;top:56px;z-index:99}
 .nav-tab{padding:11px 13px;font-size:13px;font-weight:500;cursor:pointer;border:none;background:none;color:var(--txt2);border-bottom:2.5px solid transparent;white-space:nowrap;transition:all .15s}
 .nav-tab.active{color:var(--rojo);border-bottom-color:var(--rojo)}
 .panel{display:none;padding:1.1rem;max-width:1080px;margin:0 auto}.panel.active{display:block}
@@ -1200,7 +1211,7 @@ body{font-family:'Segoe UI',system-ui,sans-serif;background:var(--bg);color:var(
           <div class="mayo-title">🏪 Descuento mayoreo <span style="font-weight:400;font-size:10px;opacity:.7">(opcional)</span></div>
           <div class="mayo-row">
             <select id="mayo-tipo" onchange="onMayoTipoChange()"><option value="pct">% Porcentaje</option><option value="precio">$ Precio negociado</option></select>
-            <input type="number" id="mayo-valor" placeholder="Ej. 15" min="0" oninput="actualizarDescMayoreo()"/>
+            <input type="number" id="mayo-valor" placeholder="Ej. 15" min="0" id="mayo-valor-input"/>
             <span class="mayo-unit" id="mayo-label">%</span>
             <button class="btn btn-sm" onclick="limpiarMayoreo()">✕</button>
           </div>
@@ -1325,7 +1336,7 @@ body{font-family:'Segoe UI',system-ui,sans-serif;background:var(--bg);color:var(
     <div class="modal-total"><div class="modal-total-lbl">Total a cobrar</div><div class="modal-total-num" id="m-total">$0</div></div>
     <div class="pay-tabs"><button class="pay-tab active" id="tab-ef" onclick="setPayTab('efectivo')">💵 Efectivo</button><button class="pay-tab" id="tab-tj" onclick="setPayTab('tarjeta')">💳 Tarjeta</button></div>
     <div id="pago-efectivo">
-      <div class="input-group"><label>Con cuanto paga el cliente</label><input type="number" id="m-pago" placeholder="Ej. 200" oninput="calcCambio()"/></div>
+      <div class="input-group"><label>Con cuanto paga el cliente</label><input type="number" id="m-pago" placeholder="Ej. 200" id="m-pago-input"/></div>
       <div class="cambio-box" id="cambio-box"><span class="cambio-lbl">Cambio</span><span class="cambio-num" id="cambio-num">$0</span></div>
     </div>
     <div id="pago-tarjeta" style="display:none"><div class="tarjeta-info"><strong>💳 Cobro en terminal</strong>Cobra <strong id="tarjeta-total-txt" style="color:var(--rojo)">$0</strong> en tu terminal y confirma cuando sea aprobado.</div></div>
