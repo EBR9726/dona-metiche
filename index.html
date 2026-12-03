@@ -8,6 +8,7 @@
 <script type="module">
   import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
   import { getDatabase, ref, set, push, onValue, update, remove, get } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-database.js";
+  import { getAuth, signInWithEmailAndPassword, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
 
   const firebaseConfig = {
     apiKey: "AIzaSyB2kHzrWrHVjflYnarEvL9UmX4nMFcfBGI",
@@ -21,6 +22,9 @@
 
   const app = initializeApp(firebaseConfig);
   const db  = getDatabase(app);
+  const auth = getAuth(app);
+  window._auth = auth;
+  window._authFns = { signInWithEmailAndPassword, signOut };
 
   const EMAILJS_CONFIG = {
     serviceId: "Ventassalsadonametiche",
@@ -37,7 +41,7 @@
   // ── ESTADO ──────────────────────────────────────────
   let inventario={}, historial={}, historialArr=[], carrito=[];
   let recetas={};          // { recetaId: {nombre, activa, tallas:{tallaId:{ml,precio,codigo}}} }
-  let promosTienda={};     // { p235:{cantidad,precio}, ... }
+  let promosTienda={}, preciosTienda={};     // { p235:{cantidad,precio}, ... }
   let scannerActivo=false, codeReader=null;
   let entradaSel=null, mermaSel=null;
   let chartInstances={};
@@ -58,7 +62,7 @@
           nombre: r.nombre+' '+t.ml+' ml',
           receta: r.nombre,
           ml: t.ml,
-          precio: t.precio||0,
+          precio: (preciosTienda[rid+'_'+tid]!==undefined?preciosTienda[rid+'_'+tid]:(t.precio||0)),
           codigo: t.codigo||''
         });
       });
@@ -104,6 +108,11 @@
       if(panelActivo('graficas'))renderGraficas();
       if(panelActivo('mermas'))renderMermas();
       if(panelActivo('envios'))renderEnvios();
+    });
+    onValue(ref(db,'tienda/precios'),snap=>{
+      preciosTienda=snap.val()||{};
+      renderProductGrid();
+      if(panelActivo('config'))renderConfig();
     });
     onValue(ref(db,'tienda/promos'),snap=>{
       promosTienda=snap.val()||{};
@@ -877,9 +886,11 @@
         '</div>'+
         '<div class="cfg-tallas" id="tallas-'+rid+'">'+
           Object.entries(r.tallas||{}).map(([tid,t])=>`
-            <div class="cfg-talla-row" id="trow-${rid}_${tid}">
-              <span style="font-size:12px;min-width:70px;font-weight:600">${t.ml} ${t.unidad||'ml'}</span>
-              <input type="text" class="cfg-input" id="tcod-${rid}_${tid}" value="${t.codigo||''}" placeholder="Código de barras" style="flex:1"/>
+            <div class="cfg-talla-row" id="trow-${rid}_${tid}" style="flex-wrap:wrap">
+              <input type="number" class="cfg-input" id="tcant-${rid}_${tid}" value="${t.ml}" min="1" style="width:72px" title="Cantidad"/>
+              <select class="cfg-input" id="tuni-${rid}_${tid}" style="width:64px">${['ml','g','kg','oz','L','pz'].map(u=>'<option value="'+u+'"'+((t.unidad||'ml')===u?' selected':'')+'>'+u+'</option>').join('')}</select>
+              <input type="number" class="cfg-input" id="tpre-${rid}_${tid}" value="${preciosTienda[rid+'_'+tid]!==undefined?preciosTienda[rid+'_'+tid]:(t.precio||0)}" min="0" style="width:78px" title="Precio MXN" placeholder="$"/>
+              <input type="text" class="cfg-input" id="tcod-${rid}_${tid}" value="${t.codigo||''}" placeholder="Código de barras" style="flex:1;min-width:120px"/>
               <button class="btn btn-sm" onclick="iniciarScanner('tcod-${rid}_${tid}')">📷</button>
               <button class="btn btn-sm" style="color:var(--rojo)" onclick="eliminarTalla('${rid}','${tid}')">✕</button>
             </div>
@@ -902,17 +913,29 @@
   }
 
   async function guardarReceta(rid){
-    const nombre=document.getElementById('rname-'+rid).value.trim();
-    if(!nombre){toast('Escribe el nombre de la receta',true);return;}
-    const activa=document.getElementById('ract-'+rid).checked;
-    const tallas={};
-    Object.keys(recetas[rid]?.tallas||{}).forEach(tid=>{
-      const codInput=document.getElementById('tcod-'+rid+'_'+tid);
-      const t=recetas[rid].tallas[tid];
-      tallas[tid]={ml:t.ml,precio:t.precio||0,codigo:codInput?codInput.value.trim():t.codigo||''};
-    });
-    await update(ref(db,'recetas/'+rid),{nombre,activa,tallas});
-    toast('Receta "'+nombre+'" guardada ✓');
+    try{
+      const nombre=document.getElementById('rname-'+rid).value.trim();
+      if(!nombre){toast('Escribe el nombre de la receta',true);return;}
+      const activa=document.getElementById('ract-'+rid).checked;
+      const actuales=(recetas[rid]&&recetas[rid].tallas)||{};
+      const tallas={}, precios={};
+      for(const tid of Object.keys(actuales)){
+        const t=actuales[tid], k=rid+'_'+tid;
+        const eCant=document.getElementById('tcant-'+k), eUni=document.getElementById('tuni-'+k),
+              ePre=document.getElementById('tpre-'+k), eCod=document.getElementById('tcod-'+k);
+        const cant=eCant?parseFloat(eCant.value):t.ml;
+        if(!cant||cant<=0){toast('Cantidad inválida en una presentación',true);return;}
+        const precio=ePre?(parseFloat(ePre.value)||0):(t.precio||0);
+        tallas[tid]={ml:cant,unidad:eUni?eUni.value:(t.unidad||'ml'),precio:precio,codigo:eCod?eCod.value.trim():(t.codigo||'')};
+        precios[k]=precio;
+      }
+      await update(ref(db,'recetas/'+rid),{nombre,activa,tallas});
+      if(Object.keys(precios).length)await update(ref(db,'tienda/precios'),precios);
+      toast('Receta "'+nombre+'" guardada ✓');
+    }catch(err){
+      console.error(err);
+      toast('No se pudo guardar: '+(err.code||err.message),true);
+    }
   }
   window.guardarReceta=guardarReceta;
 
@@ -996,10 +1019,28 @@
   document.addEventListener('click', _handleDelegatedEvent, true);
   document.addEventListener('change', _handleDelegatedEvent, true);
 
+  function loginPOS() {
+    const email = document.getElementById('pos-email').value.trim();
+    const pwd = document.getElementById('pos-pwd').value;
+    const errEl = document.getElementById('pos-login-err');
+    signInWithEmailAndPassword(auth, email, pwd)
+      .then(() => { errEl.style.display='none'; })
+      .catch((e) => { errEl.textContent='Error: '+(e.code||e.message); errEl.style.display='block'; });
+  }
+  window.loginPOS = loginPOS;
+  function logoutPOS() { signOut(auth); }
+  window.logoutPOS = logoutPOS;
+
   document.addEventListener('DOMContentLoaded', async ()=>{
-    await inicializarRecetasBase();
-    iniciarSuscripciones();
-    renderCarrito();
+    document.getElementById('app-container').style.display = 'none';
+    onAuthStateChanged(auth, async (user) => {
+      if (user) {
+        document.getElementById('auth-wall-pos').style.display = 'none';
+        document.getElementById('app-container').style.display = 'block';
+        document.getElementById('user-email-display').textContent = user.email;
+        await inicializarRecetasBase();
+        iniciarSuscripciones();
+        renderCarrito();
     // Exponer todas las funciones necesarias para Safari
     const fns = [
       'showTab','addProducto','scanAdd','setFilter','quitarItem','cambiarQty',
@@ -1018,10 +1059,15 @@
     });
     // Ejecutar llamadas pendientes
     _pendingCalls.forEach(({fn, args}) => { if(window[fn]) window[fn](...args); });
-    setTimeout(()=>{
-      const el = document.getElementById('status-txt');
-      if(el) el.textContent='En linea';
-    },2000);
+        setTimeout(()=>{
+          const el = document.getElementById('status-txt');
+          if(el) el.textContent='En linea';
+        },2000);
+      } else {
+        document.getElementById('app-container').style.display = 'none';
+        document.getElementById('auth-wall-pos').style.display = 'flex';
+      }
+    });
     // Vincular eventos que Safari no respeta como oninput inline
     const mpago = document.getElementById('m-pago-input');
     if(mpago) {
@@ -1168,10 +1214,32 @@ body{font-family:'Segoe UI',system-ui,sans-serif;background:var(--bg);color:var(
 </head>
 <body>
 
+<!-- LOGIN WALL -->
+<div id="auth-wall-pos" style="position:fixed;inset:0;background:#0A0A0A;z-index:9999;display:flex;align-items:center;justify-content:center">
+  <div style="background:#fff;border-radius:12px;padding:40px 36px;width:min(360px,90vw);text-align:center;box-shadow:0 20px 60px rgba(0,0,0,0.4)">
+    <div style="font-size:42px;margin-bottom:10px">🌶️</div>
+    <div style="font-size:20px;font-weight:700;color:#1a1714;margin-bottom:4px">Doña Metiche</div>
+    <div style="font-size:13px;color:#6b6158;margin-bottom:28px">Punto de Venta · Acceso privado</div>
+    <input type="email" id="pos-email" placeholder="Correo electrónico" value="ventasdonametiche@gmail.com"
+      style="width:100%;border:1px solid #e8e3dc;border-radius:6px;padding:12px 14px;font-size:14px;margin-bottom:12px;outline:none;font-family:inherit"/>
+    <input type="password" id="pos-pwd" placeholder="Contraseña"
+      style="width:100%;border:1px solid #e8e3dc;border-radius:6px;padding:12px 14px;font-size:14px;margin-bottom:12px;outline:none;font-family:inherit"
+      onkeydown="if(event.key==='Enter')loginPOS()"/>
+    <div id="pos-login-err" style="display:none;color:#8B1A1A;font-size:12px;margin-bottom:12px">Correo o contraseña incorrectos</div>
+    <button onclick="loginPOS()" style="width:100%;background:#8B1A1A;color:#fff;border:none;border-radius:6px;padding:14px;font-size:14px;font-weight:600;cursor:pointer">Entrar</button>
+  </div>
+</div>
+
+<!-- APP PRINCIPAL -->
+<div id="app-container">
 <div class="header">
   <div class="header-logo">🌶️</div>
   <div><div class="header-title">Salsa Doña Metiche</div><div class="header-sub">Inventario y Punto de Venta</div></div>
-  <div class="fb-status"><div class="online-dot"></div><span id="status-txt">Conectando...</span></div>
+  <div class="fb-status" style="display:flex;align-items:center;gap:10px">
+    <div class="online-dot"></div><span id="status-txt">Conectando...</span>
+    <span id="user-email-display" style="font-size:11px;opacity:.6"></span>
+    <button onclick="logoutPOS()" style="background:rgba(255,255,255,.15);border:1px solid rgba(255,255,255,.3);color:#fff;border-radius:4px;padding:4px 10px;font-size:11px;cursor:pointer">Salir</button>
+  </div>
 </div>
 
 <nav class="nav">
@@ -1379,5 +1447,6 @@ body{font-family:'Segoe UI',system-ui,sans-serif;background:var(--bg);color:var(
 
 <div id="toast-exito"><div class="te-inner"><div class="te-titulo" id="te-titulo"></div><div class="te-sub" id="te-sub"></div></div></div>
 <div class="toast" id="toast"><div class="toast-inner" id="toast-inner"></div></div>
+</div><!-- /app-container -->
 </body>
 </html>
